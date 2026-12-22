@@ -915,19 +915,155 @@ impl LocalMcpTransport {
         self.interpret_http_response(status, observed_generation.as_deref(), &text, &rpc_id)
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     async fn dispatch_trusted_ipc(
         &self,
-        _body: String,
-        _rpc_id: String,
-        _context: &RoutedDispatchContext,
+        body: String,
+        rpc_id: String,
+        context: &RoutedDispatchContext,
     ) -> RuntimeToolResult {
-        self.failure(
-            code::UNREACHABLE,
-            false,
-            "trusted local runtime IPC is unavailable on this platform",
-            None,
-        )
+        use interprocess::local_socket::traits::tokio::Stream as _;
+        use interprocess::local_socket::{GenericNamespaced, ToNsName};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let Some(expected_generation) = self.runtime_generation.as_deref() else {
+            return self.failure(
+                code::RUNTIME_GENERATION_MISMATCH,
+                false,
+                "trusted caller grant dispatch requires a reserved runtime generation",
+                None,
+            );
+        };
+        let Some(socket_path) = self.trusted_ipc_socket.as_ref() else {
+            return self.failure(
+                code::UNREACHABLE,
+                true,
+                "trusted local runtime IPC is unavailable",
+                None,
+            );
+        };
+        let pipe_name = socket_path.to_string_lossy().to_string();
+        let Ok(name) = pipe_name.to_ns_name::<GenericNamespaced>() else {
+            return self.failure(
+                code::UNREACHABLE,
+                true,
+                "trusted local runtime IPC is unavailable",
+                None,
+            );
+        };
+        let mut stream = match interprocess::local_socket::tokio::Stream::connect(name).await {
+            Ok(stream) => stream,
+            Err(_) => {
+                return self.failure(
+                    code::UNREACHABLE,
+                    true,
+                    "trusted local runtime IPC is unavailable",
+                    None,
+                );
+            }
+        };
+
+        let transport_header = if context.forwarded_from_edge {
+            "relay"
+        } else {
+            "local"
+        };
+        let mut head = format!(
+            "POST /mcp HTTP/1.1\r\nhost: localhost\r\ncontent-type: application/json\r\naccept: application/json, text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n",
+            body.len()
+        );
+        if let Some(value) = context.webchat_grants_header.as_deref() {
+            head.push_str(&format!("{EDGE_WEBCHAT_CONTROL_GRANTS_HEADER}: {value}\r\n"));
+        }
+        if let Some(value) = context.page_assist_grants_header.as_deref() {
+            head.push_str(&format!("{EDGE_PAGE_ASSIST_GRANTS_HEADER}: {value}\r\n"));
+        }
+        if let Some(value) = context.authorization_header.as_deref() {
+            head.push_str(&format!("{EDGE_WEBCHAT_AUTHORIZATION_HEADER}: {value}\r\n"));
+        }
+        if let Some(value) = context.browser_caller_session_header.as_deref() {
+            head.push_str(&format!("{EDGE_BROWSER_CALLER_SESSION_HEADER}: {value}\r\n"));
+        }
+        if let Some(value) = context.caller_browser_on_other_device_header.as_deref() {
+            head.push_str(&format!(
+                "{EDGE_CALLER_BROWSER_ON_OTHER_DEVICE_HEADER}: {value}\r\n"
+            ));
+        }
+        if let Some(value) = context.relayed_source_turn_header.as_deref() {
+            head.push_str(&format!("{EDGE_RELAYED_SOURCE_TURN_HEADER}: {value}\r\n"));
+        }
+        if let Some(value) = context.request_id.as_deref() {
+            head.push_str(&format!("{REQUEST_ID_HEADER}: {value}\r\n"));
+        }
+        head.push_str(&format!("{TRANSPORT_HEADER}: {transport_header}\r\n"));
+        head.push_str(&format!(
+            "{EDGE_EXPECTED_RUNTIME_GENERATION_HEADER}: {expected_generation}\r\n\r\n"
+        ));
+
+        let mut frame = Vec::with_capacity(head.len() + body.len());
+        frame.extend_from_slice(head.as_bytes());
+        frame.extend_from_slice(body.as_bytes());
+        if stream.write_all(&frame).await.is_err() {
+            return self.failure(
+                code::UNREACHABLE,
+                true,
+                "trusted local runtime IPC is unavailable",
+                None,
+            );
+        }
+        let _ = stream.flush().await;
+
+        let mut raw = Vec::new();
+        if stream.read_to_end(&mut raw).await.is_err() {
+            return self.failure(
+                code::UNREACHABLE,
+                true,
+                "trusted local runtime IPC is unavailable",
+                None,
+            );
+        }
+        let (status, observed_generation, text) = match Self::parse_http_response(&raw) {
+            Some(parsed) => parsed,
+            None => {
+                return self.failure(
+                    code::MALFORMED_RESPONSE,
+                    false,
+                    "malformed MCP response",
+                    None,
+                );
+            }
+        };
+        self.interpret_http_response(status, observed_generation.as_deref(), &text, &rpc_id)
+    }
+
+    /// Split a raw HTTP/1.1 response into status code, generation header and body.
+    #[cfg(windows)]
+    fn parse_http_response(raw: &[u8]) -> Option<(u16, Option<String>, String)> {
+        let header_end = raw
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .map(|pos| pos + 4)?;
+        let head = std::str::from_utf8(&raw[..header_end]).ok()?;
+        let mut lines = head.split("\r\n");
+        let status = lines
+            .next()?
+            .split_whitespace()
+            .nth(1)?
+            .parse::<u16>()
+            .ok()?;
+        let mut generation = None;
+        for line in lines {
+            let Some((name, value)) = line.split_once(':') else {
+                continue;
+            };
+            if name.eq_ignore_ascii_case(LOCAL_MCP_RUNTIME_GENERATION_HEADER)
+                && !value.trim().is_empty()
+            {
+                generation = Some(value.trim().to_owned());
+            }
+        }
+        let body = String::from_utf8_lossy(&raw[header_end..]).into_owned();
+        Some((status, generation, body))
     }
 
     fn body_failure(&self, error: HttpFailure) -> RuntimeToolResult {

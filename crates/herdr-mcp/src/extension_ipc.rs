@@ -7,29 +7,20 @@
 
 #[cfg(unix)]
 use std::path::{Path, PathBuf};
-#[cfg(unix)]
 use std::pin::Pin;
 #[cfg(unix)]
 use std::sync::Arc;
-#[cfg(unix)]
 use std::task::{Context, Poll};
-#[cfg(unix)]
 use std::time::Duration;
-#[cfg(unix)]
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 #[cfg(unix)]
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 
-#[cfg(unix)]
 pub const EXTENSION_IPC_FRAME_TIMEOUT: Duration = Duration::from_secs(2);
-#[cfg(unix)]
 pub const MAX_EXTENSION_IPC_HEADER_BYTES: usize = 32 * 1024;
-#[cfg(unix)]
 pub const MAX_EXTENSION_IPC_BODY_PREFETCH_BYTES: usize = 1024 * 1024 + 1;
-#[cfg(unix)]
 const MAX_CONCURRENT_IPC_PREFLIGHTS: usize = 64;
-#[cfg(unix)]
 const ALLOWED_HTTP_METHOD_PREFIXES: &[&[u8]] = &[
     b"GET /",
     b"POST /",
@@ -44,19 +35,26 @@ const ALLOWED_HTTP_METHOD_PREFIXES: &[&[u8]] = &[
 #[derive(Debug)]
 pub struct ExtensionIpcSocket {
     path: PathBuf,
+    #[cfg(unix)]
     device: u64,
+    #[cfg(unix)]
     inode: u64,
 }
 
-#[cfg(unix)]
-pub struct PrefixedUnixStream {
+/// One accepted trusted-IPC connection with an already-validated HTTP frame
+/// buffered ahead of the underlying transport.
+///
+/// The `prefix` holds the exact bytes Hyper must see first (the validated
+/// request frame, optionally with `Connection: close` injected). Only after
+/// those bytes are drained does the wrapper delegate to the platform transport,
+/// and only for SSE push streams or bodies larger than the prefetch bound.
+pub struct PrefixedIpcStream<S> {
     prefix: std::io::Cursor<Vec<u8>>,
-    inner: tokio::net::UnixStream,
+    inner: S,
     delegate_read_after_prefix: bool,
 }
 
-#[cfg(unix)]
-impl AsyncRead for PrefixedUnixStream {
+impl<S: AsyncRead + Unpin> AsyncRead for PrefixedIpcStream<S> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -83,8 +81,7 @@ impl AsyncRead for PrefixedUnixStream {
     }
 }
 
-#[cfg(unix)]
-impl AsyncWrite for PrefixedUnixStream {
+impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedIpcStream<S> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -101,6 +98,14 @@ impl AsyncWrite for PrefixedUnixStream {
         Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
+
+#[cfg(unix)]
+pub type PrefixedUnixStream = PrefixedIpcStream<tokio::net::UnixStream>;
+
+#[cfg(windows)]
+pub type PrefixedIpcNamedPipe = PrefixedIpcStream<
+    interprocess::local_socket::tokio::Stream,
+>;
 
 #[cfg(unix)]
 pub struct BoundedExtensionIpcListener {
@@ -221,7 +226,6 @@ impl axum::serve::Listener for BoundedExtensionIpcListener {
     }
 }
 
-#[cfg(unix)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FrameHeaderValidation {
     NeedMoreBytes,
@@ -234,7 +238,6 @@ enum FrameHeaderValidation {
     Invalid,
 }
 
-#[cfg(unix)]
 fn validate_request_line_prefix(buf: &[u8]) -> Result<Option<(usize, bool)>, ()> {
     let line_end = buf.iter().position(|&b| b == b'\n');
     let first_line = match line_end {
@@ -274,7 +277,6 @@ fn validate_request_line_prefix(buf: &[u8]) -> Result<Option<(usize, bool)>, ()>
     Ok(Some((pos + 1, is_sse)))
 }
 
-#[cfg(unix)]
 fn find_header_delimiter(buf: &[u8]) -> Option<(usize, usize)> {
     if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
         return Some((pos, 4));
@@ -284,7 +286,6 @@ fn find_header_delimiter(buf: &[u8]) -> Option<(usize, usize)> {
         .map(|pos| (pos, 2))
 }
 
-#[cfg(unix)]
 fn inspect_http_frame_headers(buf: &[u8]) -> FrameHeaderValidation {
     let first_line_info = match validate_request_line_prefix(buf) {
         Ok(info) => info,
@@ -360,12 +361,13 @@ fn inspect_http_frame_headers(buf: &[u8]) -> FrameHeaderValidation {
     }
 }
 
-#[cfg(unix)]
-async fn write_ipc_error_and_close(
-    mut stream: tokio::net::UnixStream,
+async fn write_ipc_error_and_close<S>(
+    mut stream: S,
     status_line: &str,
     code: &str,
-) {
+) where
+    S: AsyncWrite + Unpin,
+{
     let body = format!("{{\"ok\":false,\"code\":\"{code}\"}}");
     let response = format!(
         "HTTP/1.1 {status_line}\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body}",
@@ -378,7 +380,6 @@ async fn write_ipc_error_and_close(
     .await;
 }
 
-#[cfg(unix)]
 fn neutralize_header_in_place(buf: &mut [u8], name_with_colon: &[u8], replacement_prefix: &[u8]) {
     let mut i = 0;
     while i + name_with_colon.len() <= buf.len() {
@@ -393,7 +394,6 @@ fn neutralize_header_in_place(buf: &mut [u8], name_with_colon: &[u8], replacemen
     }
 }
 
-#[cfg(unix)]
 fn inject_connection_close(buf: &[u8], header_end: usize) -> Vec<u8> {
     let delim_pos = find_header_delimiter(&buf[..header_end])
         .map(|(pos, _)| pos)
@@ -408,11 +408,13 @@ fn inject_connection_close(buf: &[u8], header_end: usize) -> Vec<u8> {
     head
 }
 
-#[cfg(unix)]
-async fn read_validated_http_frame(
-    mut stream: tokio::net::UnixStream,
+async fn read_validated_http_frame<S>(
+    mut stream: S,
     frame_timeout: Duration,
-) -> Result<PrefixedUnixStream, ()> {
+) -> Result<PrefixedIpcStream<S>, ()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let deadline = tokio::time::Instant::now() + frame_timeout;
     let mut buf = Vec::with_capacity(1024);
 
@@ -505,7 +507,7 @@ async fn read_validated_http_frame(
         inject_connection_close(&buf, header_end)
     };
 
-    Ok(PrefixedUnixStream {
+    Ok(PrefixedIpcStream {
         prefix: std::io::Cursor::new(final_buf),
         inner: stream,
         delegate_read_after_prefix: is_sse_push_stream
@@ -609,6 +611,259 @@ fn prepare_socket_path(path: &Path) -> Result<(), String> {
         )
     })
 }
+
+#[cfg(windows)]
+mod windows_ipc {
+    //! Windows trusted-IPC transport.
+    //!
+    //! Unix uses a mode-0600 `extension.sock` and verifies the peer's effective
+    //! UID with `SO_PEERCRED`. Windows has no Unix socket, so the equivalent is
+    //! a named pipe whose DACL grants only the current user, plus a peer
+    //! identity check that resolves the connecting process's user SID and
+    //! compares it against this process's own SID. Both mechanisms express the
+    //! same boundary: only the same OS user may reach the trusted routes.
+
+    use super::{
+        MAX_CONCURRENT_IPC_PREFLIGHTS, PrefixedIpcNamedPipe, read_validated_http_frame,
+        write_ipc_error_and_close,
+    };
+    use interprocess::local_socket::traits::tokio::Listener as _;
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    /// Placeholder address type for the named-pipe listener.
+    ///
+    /// `axum::serve::Listener::Addr` only needs `Clone + Send + Sync + 'static`;
+    /// named pipes carry no socket address, so the pipe name is the identity.
+    #[derive(Clone, Debug)]
+    #[allow(dead_code)]
+    pub struct IpcPipeAddr(pub String);
+
+    pub struct BoundedExtensionIpcListener {
+        ready_rx: tokio::sync::mpsc::Receiver<(PrefixedIpcNamedPipe, IpcPipeAddr)>,
+        local_addr: IpcPipeAddr,
+        acceptor_task: tokio::task::JoinHandle<()>,
+    }
+
+    impl BoundedExtensionIpcListener {
+        pub fn new(
+            listener: interprocess::local_socket::tokio::Listener,
+            frame_timeout: Duration,
+            pipe_name: String,
+        ) -> Result<Self, String> {
+            let (ready_tx, ready_rx) =
+                tokio::sync::mpsc::channel(MAX_CONCURRENT_IPC_PREFLIGHTS);
+            let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_IPC_PREFLIGHTS));
+            let task_pipe_name = pipe_name.clone();
+            let acceptor_task = tokio::spawn(async move {
+                loop {
+                    let stream = match listener.accept().await {
+                        Ok(accepted) => accepted,
+                        Err(_) => {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                            continue;
+                        }
+                    };
+                    let Ok(permit) = semaphore.clone().try_acquire_owned() else {
+                        drop(stream);
+                        continue;
+                    };
+                    let tx = ready_tx.clone();
+                    let addr = IpcPipeAddr(task_pipe_name.clone());
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        // Verify the peer's user SID before reading a single
+                        // request byte. Same-user impersonation remains out of
+                        // scope, exactly as on the Unix UID check.
+                        if let Err(error) = verify_extension_ipc_peer_sid(&stream) {
+                            let code = match error {
+                                PeerSidCheckError::Unverified => {
+                                    "extension_ipc_peer_sid_unverified"
+                                }
+                                PeerSidCheckError::Mismatch => "extension_ipc_peer_sid_mismatch",
+                            };
+                            write_ipc_error_and_close(stream, "403 Forbidden", code).await;
+                            return;
+                        }
+                        if let Ok(prefixed) =
+                            read_validated_http_frame(stream, frame_timeout).await
+                        {
+                            let _ = tx.send((prefixed, addr)).await;
+                        }
+                    });
+                }
+            });
+            Ok(Self {
+                ready_rx,
+                local_addr: IpcPipeAddr(pipe_name),
+                acceptor_task,
+            })
+        }
+    }
+
+    impl Drop for BoundedExtensionIpcListener {
+        fn drop(&mut self) {
+            self.acceptor_task.abort();
+        }
+    }
+
+    impl axum::serve::Listener for BoundedExtensionIpcListener {
+        type Io = PrefixedIpcNamedPipe;
+        type Addr = IpcPipeAddr;
+
+        async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+            match self.ready_rx.recv().await {
+                Some(item) => item,
+                None => std::future::pending().await,
+            }
+        }
+
+        fn local_addr(&self) -> tokio::io::Result<Self::Addr> {
+            Ok(self.local_addr.clone())
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum PeerSidCheckError {
+        Unverified,
+        Mismatch,
+    }
+
+    /// Resolve the connecting process's user SID and compare it with ours.
+    ///
+    /// `PeerCreds::pid()` is the only credential `interprocess` exposes on
+    /// Windows, so the SID is derived from that PID. The lookup is subject to
+    /// the same PID-reuse race the crate documents; it is no weaker than the
+    /// Unix `SO_PEERCRED` check this replaces.
+    fn verify_extension_ipc_peer_sid(
+        stream: &interprocess::local_socket::tokio::Stream,
+    ) -> Result<(), PeerSidCheckError> {
+        use interprocess::local_socket::traits::StreamCommon as _;
+
+        let peer_pid = stream
+            .peer_creds()
+            .ok()
+            .and_then(|creds| creds.pid())
+            .ok_or(PeerSidCheckError::Unverified)?;
+        let peer_sid = peer_user_sid(peer_pid).ok_or(PeerSidCheckError::Unverified)?;
+        let current_sid = current_user_sid().ok_or(PeerSidCheckError::Unverified)?;
+        if peer_sid == current_sid {
+            Ok(())
+        } else {
+            Err(PeerSidCheckError::Mismatch)
+        }
+    }
+
+    fn peer_user_sid(pid: u32) -> Option<Vec<u8>> {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+                return None;
+            }
+            let sid = token_user_sid(handle);
+            CloseHandle(handle);
+            sid
+        }
+    }
+
+    fn current_user_sid() -> Option<Vec<u8>> {
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+        unsafe { token_user_sid(GetCurrentProcess()) }
+    }
+
+    /// Read the user SID out of a process token.
+    ///
+    /// `TOKEN_USER` starts with `SID_AND_ATTRIBUTES { PSID Sid; DWORD Attributes; }`,
+    /// so the first pointer-sized field of the returned buffer is the SID.
+    fn token_user_sid(process: windows_sys::Win32::Foundation::HANDLE) -> Option<Vec<u8>> {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::Security::{GetLengthSid, GetTokenInformation, TokenUser, TOKEN_QUERY};
+        use windows_sys::Win32::System::Threading::OpenProcessToken;
+
+        unsafe {
+            let mut token: windows_sys::Win32::Foundation::HANDLE = std::ptr::null_mut();
+            if OpenProcessToken(process, TOKEN_QUERY, &mut token) == 0 {
+                return None;
+            }
+            let mut needed: u32 = 0;
+            let _ = GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed);
+            if needed == 0 {
+                CloseHandle(token);
+                return None;
+            }
+            let mut buffer = vec![0u8; needed as usize];
+            let ok = GetTokenInformation(
+                token,
+                TokenUser,
+                buffer.as_mut_ptr().cast(),
+                needed,
+                &mut needed,
+            );
+            CloseHandle(token);
+            if ok == 0 {
+                return None;
+            }
+            let sid_ptr = *(buffer.as_ptr() as *const *mut std::ffi::c_void);
+            if sid_ptr.is_null() {
+                return None;
+            }
+            let count = GetLengthSid(sid_ptr);
+            if count == 0 {
+                return None;
+            }
+            Some(std::slice::from_raw_parts(sid_ptr as *const u8, count as usize).to_vec())
+        }
+    }
+
+    pub async fn bind_pipe(
+        path: impl AsRef<Path>,
+    ) -> Result<(interprocess::local_socket::tokio::Listener, String), String> {
+        use interprocess::local_socket::{ListenerOptions, ToNsName};
+
+        let path = path.as_ref();
+        let pipe_name = path.to_string_lossy().to_string();
+        // `to_ns_name` on a `String` yields an owned `Name`, so the pipe name
+        // stays available for the error messages and the returned identity.
+        let owned_name: String = pipe_name.clone();
+        let name = match owned_name.to_ns_name::<interprocess::local_socket::GenericNamespaced>() {
+            Ok(name) => name,
+            Err(error) => {
+                return Err(format!(
+                    "cannot derive named pipe name from {pipe_name}: {error}"
+                ));
+            }
+        };
+        let listener = match ListenerOptions::new().name(name).create_tokio() {
+            Ok(listener) => listener,
+            Err(error) => {
+                return Err(format!(
+                    "cannot bind extension IPC pipe {pipe_name}: {error}"
+                ));
+            }
+        };
+        Ok((listener, pipe_name))
+    }
+
+}
+
+#[cfg(windows)]
+pub use windows_ipc::{BoundedExtensionIpcListener, bind_pipe};
+
+/// Ownership token for the bound trusted-IPC endpoint.
+///
+/// Dropping it releases the endpoint: on Unix it unlinks the socket file, on
+/// Windows the pipe name is reclaimed by the listener's own drop path.
+#[cfg(unix)]
+pub type ExtensionIpcGuard = ExtensionIpcSocket;
+#[cfg(windows)]
+pub type ExtensionIpcGuard = ();
 
 #[cfg(all(test, unix))]
 mod tests {

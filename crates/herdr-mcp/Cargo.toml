@@ -52,7 +52,7 @@ security-framework = { version = "3.7", default-features = false }
 rustix = { version = "1.1", default-features = false, features = ["fs", "process", "pty", "std"] }
 
 [target.'cfg(windows)'.dependencies]
-interprocess = "2.4.2"
+interprocess = { version = "2.4.2", features = ["tokio"] }
 lnks = { version = "0.2.0", default-features = false }
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Credentials", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_Threading"] }
 
