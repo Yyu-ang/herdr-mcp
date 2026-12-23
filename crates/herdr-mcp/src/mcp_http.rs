@@ -5,11 +5,11 @@ pub(crate) mod tailnet_attach;
 
 use crate::browser_control;
 use crate::exec_sessions::ExecRegistry;
+#[cfg(windows)]
+use crate::extension_ipc::bind_pipe;
 use crate::extension_ipc::{
     BoundedExtensionIpcListener, EXTENSION_IPC_FRAME_TIMEOUT, ExtensionIpcGuard,
 };
-#[cfg(windows)]
-use crate::extension_ipc::bind_pipe;
 use crate::herdr::HerdrClient;
 use crate::mcp::{
     self, BrowserCallerAuthorization, BrowserCallerGrant, BrowserCallerSessionIdentity,
@@ -674,43 +674,51 @@ async fn prepare_candidate_server_with_store(
     };
     let app = loopback_candidate_router(state.clone(), tailnet_private_state);
 
+    #[cfg(unix)]
     let extension_ipc = match env::var_os("HERDR_EXTENSION_IPC_SOCKET") {
         Some(socket_path) => {
-            #[cfg(unix)]
-            {
-                let (extension_listener, guard) = ExtensionIpcSocket::bind(socket_path).await?;
-                let bounded_listener = BoundedExtensionIpcListener::new(
-                    extension_listener,
-                    EXTENSION_IPC_FRAME_TIMEOUT,
-                )?;
-                let mut extension_state = state.clone();
-                extension_state.trusted_extension_ipc = true;
-                let extension_app = candidate_router(extension_state);
-                let task = tokio::spawn(async move {
-                    axum::serve(bounded_listener, extension_app)
-                        .await
-                        .map_err(|error| format!("candidate extension IPC server failed: {error}"))
-                });
-                Some((task, guard))
-            }
-            #[cfg(windows)]
-            {
-                let (extension_listener, pipe_name) = bind_pipe(socket_path).await?;
-                let bounded_listener = BoundedExtensionIpcListener::new(
-                    extension_listener,
-                    EXTENSION_IPC_FRAME_TIMEOUT,
-                    pipe_name,
-                )?;
-                let mut extension_state = state.clone();
-                extension_state.trusted_extension_ipc = true;
-                let extension_app = candidate_router(extension_state);
-                let task = tokio::spawn(async move {
-                    axum::serve(bounded_listener, extension_app)
-                        .await
-                        .map_err(|error| format!("candidate extension IPC server failed: {error}"))
-                });
-                Some((task, ()))
-            }
+            let (extension_listener, guard) = ExtensionIpcSocket::bind(socket_path).await?;
+            let bounded_listener =
+                BoundedExtensionIpcListener::new(extension_listener, EXTENSION_IPC_FRAME_TIMEOUT)?;
+            let mut extension_state = state.clone();
+            extension_state.trusted_extension_ipc = true;
+            let extension_app = candidate_router(extension_state);
+            let task = tokio::spawn(async move {
+                axum::serve(bounded_listener, extension_app)
+                    .await
+                    .map_err(|error| format!("candidate extension IPC server failed: {error}"))
+            });
+            Some((task, guard))
+        }
+        None => None,
+    };
+    // Windows binds the trusted pipe only when the service manager (or an
+    // explicit operator/test configuration) sets HERDR_EXTENSION_IPC_SOCKET,
+    // mirroring the Unix opt-in. The configured value is a filesystem path;
+    // the pipe name is derived from it by hashing, since a full Windows path
+    // is not a legal pipe name.
+    #[cfg(windows)]
+    let extension_ipc = match env::var_os("HERDR_EXTENSION_IPC_SOCKET") {
+        Some(socket_path) => {
+            let pipe_name = crate::extension_ipc::trusted_ipc_pipe_name_for(Some(
+                std::path::Path::new(&socket_path),
+            ));
+            let (extension_listener, returned_name) =
+                bind_pipe(std::path::Path::new(&pipe_name)).await?;
+            let bounded_listener = BoundedExtensionIpcListener::new(
+                extension_listener,
+                EXTENSION_IPC_FRAME_TIMEOUT,
+                returned_name,
+            )?;
+            let mut extension_state = state.clone();
+            extension_state.trusted_extension_ipc = true;
+            let extension_app = candidate_router(extension_state);
+            let task = tokio::spawn(async move {
+                axum::serve(bounded_listener, extension_app)
+                    .await
+                    .map_err(|error| format!("candidate extension IPC server failed: {error}"))
+            });
+            Some((task, ()))
         }
         None => None,
     };

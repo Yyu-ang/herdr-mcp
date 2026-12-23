@@ -103,9 +103,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedIpcStream<S> {
 pub type PrefixedUnixStream = PrefixedIpcStream<tokio::net::UnixStream>;
 
 #[cfg(windows)]
-pub type PrefixedIpcNamedPipe = PrefixedIpcStream<
-    interprocess::local_socket::tokio::Stream,
->;
+pub type PrefixedIpcNamedPipe = PrefixedIpcStream<interprocess::local_socket::tokio::Stream>;
 
 #[cfg(unix)]
 pub struct BoundedExtensionIpcListener {
@@ -361,11 +359,8 @@ fn inspect_http_frame_headers(buf: &[u8]) -> FrameHeaderValidation {
     }
 }
 
-async fn write_ipc_error_and_close<S>(
-    mut stream: S,
-    status_line: &str,
-    code: &str,
-) where
+async fn write_ipc_error_and_close<S>(mut stream: S, status_line: &str, code: &str)
+where
     S: AsyncWrite + Unpin,
 {
     let body = format!("{{\"ok\":false,\"code\":\"{code}\"}}");
@@ -616,21 +611,33 @@ fn prepare_socket_path(path: &Path) -> Result<(), String> {
 mod windows_ipc {
     //! Windows trusted-IPC transport.
     //!
-    //! Unix uses a mode-0600 `extension.sock` and verifies the peer's effective
-    //! UID with `SO_PEERCRED`. Windows has no Unix socket, so the equivalent is
-    //! a named pipe whose DACL grants only the current user, plus a peer
-    //! identity check that resolves the connecting process's user SID and
-    //! compares it against this process's own SID. Both mechanisms express the
-    //! same boundary: only the same OS user may reach the trusted routes.
+    //! The trusted endpoint is a named pipe whose protected DACL contains a
+    //! single ACE granting full access to the current user's SID. The
+    //! `interprocess` local-socket listener leaves `accept_remote` at its
+    //! default `false`, so the pipe is created with `PIPE_REJECT_REMOTE_CLIENTS`,
+    //! and the DACL is applied at pipe creation time. Windows therefore
+    //! enforces the boundary when a client opens the pipe handle. Unlike Unix
+    //! `SO_PEERCRED`, there is no per-connection credential query after accept:
+    //! a PID/token lookup is subject to PID reuse and is unnecessary once the
+    //! pipe DACL is enforced. Same-user impersonation remains out of scope on
+    //! both platforms.
 
-    use super::{
-        MAX_CONCURRENT_IPC_PREFLIGHTS, PrefixedIpcNamedPipe, read_validated_http_frame,
-        write_ipc_error_and_close,
-    };
+    use super::{MAX_CONCURRENT_IPC_PREFLIGHTS, PrefixedIpcNamedPipe, read_validated_http_frame};
     use interprocess::local_socket::traits::tokio::Listener as _;
+    use interprocess::os::windows::local_socket::ListenerOptionsExt;
+    use interprocess::os::windows::security_descriptor::{
+        AsSecurityDescriptorExt, BorrowedSecurityDescriptor, SecurityDescriptor,
+    };
     use std::path::Path;
     use std::sync::Arc;
     use std::time::Duration;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LocalFree};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TokenUser};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
     /// Placeholder address type for the named-pipe listener.
     ///
@@ -652,8 +659,7 @@ mod windows_ipc {
             frame_timeout: Duration,
             pipe_name: String,
         ) -> Result<Self, String> {
-            let (ready_tx, ready_rx) =
-                tokio::sync::mpsc::channel(MAX_CONCURRENT_IPC_PREFLIGHTS);
+            let (ready_tx, ready_rx) = tokio::sync::mpsc::channel(MAX_CONCURRENT_IPC_PREFLIGHTS);
             let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_IPC_PREFLIGHTS));
             let task_pipe_name = pipe_name.clone();
             let acceptor_task = tokio::spawn(async move {
@@ -673,21 +679,10 @@ mod windows_ipc {
                     let addr = IpcPipeAddr(task_pipe_name.clone());
                     tokio::spawn(async move {
                         let _permit = permit;
-                        // Verify the peer's user SID before reading a single
-                        // request byte. Same-user impersonation remains out of
-                        // scope, exactly as on the Unix UID check.
-                        if let Err(error) = verify_extension_ipc_peer_sid(&stream) {
-                            let code = match error {
-                                PeerSidCheckError::Unverified => {
-                                    "extension_ipc_peer_sid_unverified"
-                                }
-                                PeerSidCheckError::Mismatch => "extension_ipc_peer_sid_mismatch",
-                            };
-                            write_ipc_error_and_close(stream, "403 Forbidden", code).await;
-                            return;
-                        }
-                        if let Ok(prefixed) =
-                            read_validated_http_frame(stream, frame_timeout).await
+                        // Access control is enforced by the pipe DACL before
+                        // the handle is opened; continue directly with frame
+                        // validation on the accepted same-user connection.
+                        if let Ok(prefixed) = read_validated_http_frame(stream, frame_timeout).await
                         {
                             let _ = tx.send((prefixed, addr)).await;
                         }
@@ -724,71 +719,9 @@ mod windows_ipc {
         }
     }
 
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    enum PeerSidCheckError {
-        Unverified,
-        Mismatch,
-    }
-
-    /// Resolve the connecting process's user SID and compare it with ours.
-    ///
-    /// `PeerCreds::pid()` is the only credential `interprocess` exposes on
-    /// Windows, so the SID is derived from that PID. The lookup is subject to
-    /// the same PID-reuse race the crate documents; it is no weaker than the
-    /// Unix `SO_PEERCRED` check this replaces.
-    fn verify_extension_ipc_peer_sid(
-        stream: &interprocess::local_socket::tokio::Stream,
-    ) -> Result<(), PeerSidCheckError> {
-        use interprocess::local_socket::traits::StreamCommon as _;
-
-        let peer_pid = stream
-            .peer_creds()
-            .ok()
-            .and_then(|creds| creds.pid())
-            .ok_or(PeerSidCheckError::Unverified)?;
-        let peer_sid = peer_user_sid(peer_pid).ok_or(PeerSidCheckError::Unverified)?;
-        let current_sid = current_user_sid().ok_or(PeerSidCheckError::Unverified)?;
-        if peer_sid == current_sid {
-            Ok(())
-        } else {
-            Err(PeerSidCheckError::Mismatch)
-        }
-    }
-
-    fn peer_user_sid(pid: u32) -> Option<Vec<u8>> {
-        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
-        use windows_sys::Win32::System::Threading::{
-            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-        };
-
+    fn token_user_sid_string(process: HANDLE) -> Option<String> {
         unsafe {
-            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-            if handle.is_null() || handle == INVALID_HANDLE_VALUE {
-                return None;
-            }
-            let sid = token_user_sid(handle);
-            CloseHandle(handle);
-            sid
-        }
-    }
-
-    fn current_user_sid() -> Option<Vec<u8>> {
-        use windows_sys::Win32::System::Threading::GetCurrentProcess;
-
-        unsafe { token_user_sid(GetCurrentProcess()) }
-    }
-
-    /// Read the user SID out of a process token.
-    ///
-    /// `TOKEN_USER` starts with `SID_AND_ATTRIBUTES { PSID Sid; DWORD Attributes; }`,
-    /// so the first pointer-sized field of the returned buffer is the SID.
-    fn token_user_sid(process: windows_sys::Win32::Foundation::HANDLE) -> Option<Vec<u8>> {
-        use windows_sys::Win32::Foundation::CloseHandle;
-        use windows_sys::Win32::Security::{GetLengthSid, GetTokenInformation, TokenUser, TOKEN_QUERY};
-        use windows_sys::Win32::System::Threading::OpenProcessToken;
-
-        unsafe {
-            let mut token: windows_sys::Win32::Foundation::HANDLE = std::ptr::null_mut();
+            let mut token: HANDLE = std::ptr::null_mut();
             if OpenProcessToken(process, TOKEN_QUERY, &mut token) == 0 {
                 return None;
             }
@@ -798,7 +731,8 @@ mod windows_ipc {
                 CloseHandle(token);
                 return None;
             }
-            let mut buffer = vec![0u8; needed as usize];
+            // Keep pointer-sized alignment for TOKEN_USER.
+            let mut buffer = vec![0_u64; ((needed as usize).saturating_add(7)) / 8];
             let ok = GetTokenInformation(
                 token,
                 TokenUser,
@@ -814,12 +748,56 @@ mod windows_ipc {
             if sid_ptr.is_null() {
                 return None;
             }
-            let count = GetLengthSid(sid_ptr);
-            if count == 0 {
+            let mut raw_string: windows_sys::core::PWSTR = std::ptr::null_mut();
+            if ConvertSidToStringSidW(sid_ptr, &mut raw_string) == 0 {
                 return None;
             }
-            Some(std::slice::from_raw_parts(sid_ptr as *const u8, count as usize).to_vec())
+            let mut len = 0_usize;
+            while *raw_string.add(len) != 0 {
+                len += 1;
+            }
+            let value = String::from_utf16_lossy(std::slice::from_raw_parts(raw_string, len));
+            LocalFree(raw_string.cast());
+            Some(value)
         }
+    }
+
+    fn current_user_sid_string() -> Option<String> {
+        unsafe { token_user_sid_string(GetCurrentProcess()) }
+    }
+
+    fn pipe_security_descriptor_sddl(user_sid: &str) -> String {
+        format!("D:P(A;;GA;;;{user_sid})")
+    }
+
+    fn build_pipe_security_descriptor() -> Result<SecurityDescriptor, String> {
+        let user_sid = current_user_sid_string()
+            .ok_or_else(|| "cannot resolve current user SID for extension IPC pipe".to_owned())?;
+        let sddl = pipe_security_descriptor_sddl(&user_sid);
+        let wide: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut raw_sd: *mut std::ffi::c_void = std::ptr::null_mut();
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                wide.as_ptr(),
+                SDDL_REVISION_1,
+                &mut raw_sd,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(format!(
+                "cannot build extension IPC pipe security descriptor: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let owned =
+            unsafe { BorrowedSecurityDescriptor::from_ptr(raw_sd.cast_const()) }.to_owned_sd();
+        unsafe {
+            LocalFree(raw_sd);
+        }
+        owned.map_err(|error| {
+            format!("cannot retain extension IPC pipe security descriptor: {error}")
+        })
     }
 
     pub async fn bind_pipe(
@@ -840,7 +818,15 @@ mod windows_ipc {
                 ));
             }
         };
-        let listener = match ListenerOptions::new().name(name).create_tokio() {
+        let security_descriptor = build_pipe_security_descriptor()?;
+        // The local-socket listener maps to PipeListenerOptions with
+        // accept_remote=false (PIPE_REJECT_REMOTE_CLIENTS) by default, and the
+        // protected DACL above restricts clients to the current user SID.
+        let listener = match ListenerOptions::new()
+            .name(name)
+            .security_descriptor(security_descriptor)
+            .create_tokio()
+        {
             Ok(listener) => listener,
             Err(error) => {
                 return Err(format!(
@@ -851,10 +837,163 @@ mod windows_ipc {
         Ok((listener, pipe_name))
     }
 
+    /// Derive a valid Windows named-pipe name from the configured trusted IPC
+    /// socket path (or the discovered runtime config directory). The result
+    /// contains no backslashes or other characters that are illegal in a pipe
+    /// name, so both the server and the client agree on one identity even when
+    /// `HERDR_EXTENSION_IPC_SOCKET` points at a Windows path. Values that are
+    /// already legal pipe names are returned unchanged so test fixtures and
+    /// explicit overrides keep working.
+    pub fn trusted_ipc_pipe_name_for(socket: Option<&std::path::Path>) -> String {
+        use sha2::{Digest, Sha256};
+        use std::env;
+
+        // An explicit socket identity wins over ambient environment state,
+        // so server and client derive the same pipe name from the same
+        // configured path.
+        let base = socket
+            .map(std::path::Path::to_path_buf)
+            .or_else(|| env::var_os("HERDR_EXTENSION_IPC_SOCKET").map(std::path::PathBuf::from))
+            .or_else(|| {
+                crate::paths::RuntimePaths::discover()
+                    .ok()
+                    .map(|paths| paths.config_dir.join("extension.sock"))
+            })
+            .map(|path| path.to_string_lossy().to_string())
+            .unwrap_or_else(|| "herdr-mcp-extension-ipc".to_owned());
+
+        // Already a legal pipe name: use it verbatim.
+        if !base.chars().any(|c| c == '\\' || c == '/' || c == ':') && !base.is_empty() {
+            return base;
+        }
+
+        let digest = Sha256::digest(base.as_bytes());
+        let mut name = String::from("herdr-mcp-ext-ipc-");
+        for byte in digest.iter().take(16) {
+            use std::fmt::Write as _;
+            let _ = write!(name, "{:02x}", byte);
+        }
+        name
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use interprocess::local_socket::traits::tokio::Stream as _;
+        use interprocess::local_socket::{GenericNamespaced, ToNsName};
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use windows_sys::Win32::Security::DACL_SECURITY_INFORMATION;
+
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+        fn temp_pipe_name() -> String {
+            format!(
+                "herdr-mcp-ext-ipc-test-{}-{}",
+                std::process::id(),
+                NEXT_ID.fetch_add(1, Ordering::Relaxed)
+            )
+        }
+
+        #[test]
+        fn pipe_name_derived_from_windows_path_is_legal_and_deterministic() {
+            let socket =
+                std::path::Path::new(r"C:\Users\tester\AppData\Roaming\herdr-mcp\extension.sock");
+            let name = trusted_ipc_pipe_name_for(Some(socket));
+            assert!(name.starts_with("herdr-mcp-ext-ipc-"), "name: {name}");
+            assert!(
+                !name.chars().any(|c| c == '\\' || c == '/' || c == ':'),
+                "illegal pipe name: {name}"
+            );
+            // Server (env path) and client (discovered path) must agree.
+            assert_eq!(name, trusted_ipc_pipe_name_for(Some(socket)));
+            let other =
+                std::path::Path::new(r"C:\Users\other\AppData\Roaming\herdr-mcp\extension.sock");
+            assert_ne!(name, trusted_ipc_pipe_name_for(Some(other)));
+            // Already-legal names pass through unchanged.
+            assert_eq!(
+                trusted_ipc_pipe_name_for(Some(std::path::Path::new("herdr-test-pipe"))),
+                "herdr-test-pipe"
+            );
+        }
+
+        #[test]
+        fn pipe_dacl_is_protected_and_grants_only_the_current_user() {
+            let sid = current_user_sid_string().expect("current user SID");
+            assert_eq!(
+                pipe_security_descriptor_sddl(&sid),
+                format!("D:P(A;;GA;;;{sid})")
+            );
+            let descriptor = build_pipe_security_descriptor().unwrap();
+            let serialized = descriptor
+                .serialize(DACL_SECURITY_INFORMATION, |value| {
+                    value.to_string_lossy().to_string()
+                })
+                .unwrap();
+            assert!(serialized.contains(&sid), "serialized DACL: {serialized}");
+            assert_eq!(serialized.matches(";;;").count(), 1, "dacl: {serialized}");
+            assert!(serialized.starts_with("D:P"), "dacl: {serialized}");
+            for other in ["WD", "AU", "BU", "AN", "BG", "SY"] {
+                assert!(
+                    !serialized.contains(&format!(";;;{other})")),
+                    "unexpected non-owner principal {other} in {serialized}"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn named_pipe_accepts_same_user_and_rejects_malformed_frames() {
+            use axum::{Router, routing::get};
+
+            let pipe_name = temp_pipe_name();
+            let (listener, returned_name) = bind_pipe(&pipe_name).await.unwrap();
+            assert_eq!(returned_name, pipe_name);
+            let bounded = BoundedExtensionIpcListener::new(
+                listener,
+                Duration::from_millis(300),
+                pipe_name.clone(),
+            )
+            .unwrap_or_else(|error| panic!("listener init failed: {error}"));
+            let app = Router::new().route("/health", get(|| async { "{\"ok\":true}" }));
+            let server = tokio::spawn(async move {
+                let _ = axum::serve(bounded, app).await;
+            });
+
+            let name = pipe_name.clone().to_ns_name::<GenericNamespaced>().unwrap();
+            let mut malformed = interprocess::local_socket::tokio::Stream::connect(name)
+                .await
+                .unwrap();
+            malformed
+                .write_all(b"CONNECT /mcp HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .await
+                .unwrap();
+            let mut malformed_resp = Vec::new();
+            malformed.read_to_end(&mut malformed_resp).await.unwrap();
+            let text = String::from_utf8_lossy(&malformed_resp);
+            assert!(text.starts_with("HTTP/1.1 400 Bad Request"), "got: {text}");
+            assert!(text.contains("extension_ipc_invalid_frame_header"));
+
+            let name = pipe_name.to_ns_name::<GenericNamespaced>().unwrap();
+            let mut valid = interprocess::local_socket::tokio::Stream::connect(name)
+                .await
+                .unwrap();
+            valid
+                .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .await
+                .unwrap();
+            let mut valid_resp = Vec::new();
+            valid.read_to_end(&mut valid_resp).await.unwrap();
+            let text = String::from_utf8_lossy(&valid_resp);
+            assert!(text.starts_with("HTTP/1.1 200 OK"), "got: {text}");
+            assert!(text.contains("{\"ok\":true}"));
+
+            server.abort();
+        }
+    }
 }
 
 #[cfg(windows)]
-pub use windows_ipc::{BoundedExtensionIpcListener, bind_pipe};
+pub use windows_ipc::{BoundedExtensionIpcListener, bind_pipe, trusted_ipc_pipe_name_for};
 
 /// Ownership token for the bound trusted-IPC endpoint.
 ///
