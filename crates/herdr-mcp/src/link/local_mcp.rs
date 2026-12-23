@@ -20,15 +20,10 @@ use serde_json::{Map, Number, Value, json};
 use tokio::sync::watch;
 use url::Url;
 
-#[cfg(unix)]
 use http_body_util::{BodyExt, Full};
-#[cfg(unix)]
 use hyper::body::Bytes;
-#[cfg(unix)]
 use hyper::client::conn::http1;
-#[cfg(unix)]
 use hyper::header::HOST;
-#[cfg(unix)]
 use hyper_util::rt::TokioIo;
 #[cfg(unix)]
 use tokio::net::UnixStream;
@@ -774,49 +769,72 @@ impl LocalMcpTransport {
         self.interpret_http_response(status, observed_generation.as_deref(), &text, &rpc_id)
     }
 
-    #[cfg(unix)]
-    async fn dispatch_trusted_ipc(
+    #[cfg(any(unix, windows))]
+    fn build_trusted_ipc_request(
         &self,
         body: String,
-        rpc_id: String,
         context: &RoutedDispatchContext,
-    ) -> RuntimeToolResult {
-        let webchat_grants_header = context.webchat_grants_header.as_deref();
-        let page_assist_grants_header = context.page_assist_grants_header.as_deref();
-        let authorization_header = context.authorization_header.as_deref();
-        let browser_caller_session_header = context.browser_caller_session_header.as_deref();
-        let caller_browser_on_other_device_header =
-            context.caller_browser_on_other_device_header.as_deref();
-        let relayed_source_turn_header = context.relayed_source_turn_header.as_deref();
-        let request_id_header = context.request_id.as_deref();
+        expected_generation: &str,
+    ) -> Result<hyper::Request<Full<Bytes>>, ()> {
         let transport_header = if context.forwarded_from_edge {
             "relay"
         } else {
             "local"
         };
-        let Some(expected_generation) = self.runtime_generation.as_deref() else {
-            return self.failure(
-                code::RUNTIME_GENERATION_MISMATCH,
-                false,
-                "trusted caller grant dispatch requires a reserved runtime generation",
-                None,
-            );
-        };
-        let Some(socket_path) = self.trusted_ipc_socket.as_ref() else {
-            return self.failure(
-                code::UNREACHABLE,
-                true,
-                "trusted local runtime IPC is unavailable",
-                None,
-            );
-        };
-        let stream = match UnixStream::connect(socket_path).await {
-            Ok(stream) => stream,
-            Err(_) => {
+        let mut request_builder = hyper::Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header(HOST, "localhost")
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream");
+        if let Some(value) = context.webchat_grants_header.as_deref() {
+            request_builder = request_builder.header(EDGE_WEBCHAT_CONTROL_GRANTS_HEADER, value);
+        }
+        if let Some(value) = context.page_assist_grants_header.as_deref() {
+            request_builder = request_builder.header(EDGE_PAGE_ASSIST_GRANTS_HEADER, value);
+        }
+        if let Some(value) = context.authorization_header.as_deref() {
+            request_builder = request_builder.header(EDGE_WEBCHAT_AUTHORIZATION_HEADER, value);
+        }
+        if let Some(value) = context.browser_caller_session_header.as_deref() {
+            request_builder = request_builder.header(EDGE_BROWSER_CALLER_SESSION_HEADER, value);
+        }
+        if let Some(value) = context.caller_browser_on_other_device_header.as_deref() {
+            request_builder =
+                request_builder.header(EDGE_CALLER_BROWSER_ON_OTHER_DEVICE_HEADER, value);
+        }
+        if let Some(value) = context.relayed_source_turn_header.as_deref() {
+            request_builder = request_builder.header(EDGE_RELAYED_SOURCE_TURN_HEADER, value);
+        }
+        if let Some(value) = context.request_id.as_deref() {
+            request_builder = request_builder.header(REQUEST_ID_HEADER, value);
+        }
+        request_builder = request_builder.header(TRANSPORT_HEADER, transport_header);
+        request_builder
+            .header(EDGE_EXPECTED_RUNTIME_GENERATION_HEADER, expected_generation)
+            .body(Full::new(Bytes::from(body)))
+            .map_err(|_| ())
+    }
+
+    #[cfg(any(unix, windows))]
+    async fn dispatch_trusted_ipc_over_stream<S>(
+        &self,
+        stream: S,
+        body: String,
+        rpc_id: String,
+        context: &RoutedDispatchContext,
+        expected_generation: &str,
+    ) -> RuntimeToolResult
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        let request = match self.build_trusted_ipc_request(body, context, expected_generation) {
+            Ok(request) => request,
+            Err(()) => {
                 return self.failure(
-                    code::UNREACHABLE,
-                    true,
-                    "trusted local runtime IPC is unavailable",
+                    code::BAD_REQUEST,
+                    false,
+                    "invalid trusted caller grant context",
                     None,
                 );
             }
@@ -836,49 +854,6 @@ impl LocalMcpTransport {
         tokio::spawn(async move {
             let _ = connection.await;
         });
-        let mut request_builder = hyper::Request::builder()
-            .method("POST")
-            .uri("/mcp")
-            .header(HOST, "localhost")
-            .header("content-type", "application/json")
-            .header("accept", "application/json, text/event-stream");
-        if let Some(value) = webchat_grants_header {
-            request_builder = request_builder.header(EDGE_WEBCHAT_CONTROL_GRANTS_HEADER, value);
-        }
-        if let Some(value) = page_assist_grants_header {
-            request_builder = request_builder.header(EDGE_PAGE_ASSIST_GRANTS_HEADER, value);
-        }
-        if let Some(value) = authorization_header {
-            request_builder = request_builder.header(EDGE_WEBCHAT_AUTHORIZATION_HEADER, value);
-        }
-        if let Some(value) = browser_caller_session_header {
-            request_builder = request_builder.header(EDGE_BROWSER_CALLER_SESSION_HEADER, value);
-        }
-        if let Some(value) = caller_browser_on_other_device_header {
-            request_builder =
-                request_builder.header(EDGE_CALLER_BROWSER_ON_OTHER_DEVICE_HEADER, value);
-        }
-        if let Some(value) = relayed_source_turn_header {
-            request_builder = request_builder.header(EDGE_RELAYED_SOURCE_TURN_HEADER, value);
-        }
-        if let Some(value) = request_id_header {
-            request_builder = request_builder.header(REQUEST_ID_HEADER, value);
-        }
-        request_builder = request_builder.header(TRANSPORT_HEADER, transport_header);
-        let request = match request_builder
-            .header(EDGE_EXPECTED_RUNTIME_GENERATION_HEADER, expected_generation)
-            .body(Full::new(Bytes::from(body)))
-        {
-            Ok(request) => request,
-            Err(_) => {
-                return self.failure(
-                    code::BAD_REQUEST,
-                    false,
-                    "invalid trusted caller grant context",
-                    None,
-                );
-            }
-        };
         let mut response = match sender.send_request(request).await {
             Ok(response) => response,
             Err(_) => {
@@ -915,19 +890,85 @@ impl LocalMcpTransport {
         self.interpret_http_response(status, observed_generation.as_deref(), &text, &rpc_id)
     }
 
-    #[cfg(not(unix))]
+    #[cfg(unix)]
     async fn dispatch_trusted_ipc(
         &self,
-        _body: String,
-        _rpc_id: String,
-        _context: &RoutedDispatchContext,
+        body: String,
+        rpc_id: String,
+        context: &RoutedDispatchContext,
     ) -> RuntimeToolResult {
-        self.failure(
-            code::UNREACHABLE,
-            false,
-            "trusted local runtime IPC is unavailable on this platform",
-            None,
-        )
+        let Some(expected_generation) = self.runtime_generation.as_deref() else {
+            return self.failure(
+                code::RUNTIME_GENERATION_MISMATCH,
+                false,
+                "trusted caller grant dispatch requires a reserved runtime generation",
+                None,
+            );
+        };
+        let Some(socket_path) = self.trusted_ipc_socket.as_ref() else {
+            return self.failure(
+                code::UNREACHABLE,
+                true,
+                "trusted local runtime IPC is unavailable",
+                None,
+            );
+        };
+        let stream = match UnixStream::connect(socket_path).await {
+            Ok(stream) => stream,
+            Err(_) => {
+                return self.failure(
+                    code::UNREACHABLE,
+                    true,
+                    "trusted local runtime IPC is unavailable",
+                    None,
+                );
+            }
+        };
+        self.dispatch_trusted_ipc_over_stream(stream, body, rpc_id, context, expected_generation)
+            .await
+    }
+
+    #[cfg(windows)]
+    async fn dispatch_trusted_ipc(
+        &self,
+        body: String,
+        rpc_id: String,
+        context: &RoutedDispatchContext,
+    ) -> RuntimeToolResult {
+        use interprocess::local_socket::traits::tokio::Stream as _;
+        use interprocess::local_socket::{GenericNamespaced, ToNsName};
+
+        let Some(expected_generation) = self.runtime_generation.as_deref() else {
+            return self.failure(
+                code::RUNTIME_GENERATION_MISMATCH,
+                false,
+                "trusted caller grant dispatch requires a reserved runtime generation",
+                None,
+            );
+        };
+        let pipe_name =
+            crate::extension_ipc::trusted_ipc_pipe_name_for(self.trusted_ipc_socket.as_deref());
+        let Ok(name) = pipe_name.to_ns_name::<GenericNamespaced>() else {
+            return self.failure(
+                code::UNREACHABLE,
+                true,
+                "trusted local runtime IPC is unavailable",
+                None,
+            );
+        };
+        let stream = match interprocess::local_socket::tokio::Stream::connect(name).await {
+            Ok(stream) => stream,
+            Err(_) => {
+                return self.failure(
+                    code::UNREACHABLE,
+                    true,
+                    "trusted local runtime IPC is unavailable",
+                    None,
+                );
+            }
+        };
+        self.dispatch_trusted_ipc_over_stream(stream, body, rpc_id, context, expected_generation)
+            .await
     }
 
     fn body_failure(&self, error: HttpFailure) -> RuntimeToolResult {
@@ -1840,6 +1881,106 @@ mod tests {
         (format!("http://{address}/mcp"), request_rx, disconnect_rx)
     }
 
+    #[cfg(windows)]
+    struct PipeResponsePlan {
+        delay_ms: u64,
+        parts: Vec<Vec<u8>>,
+        stall_after_ms: u64,
+    }
+
+    #[cfg(windows)]
+    fn unique_test_pipe_name() -> String {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        format!(
+            "herdr-mcp-local-mcp-test-{}-{}",
+            std::process::id(),
+            NEXT_ID.fetch_add(1, Ordering::Relaxed)
+        )
+    }
+
+    #[cfg(windows)]
+    async fn spawn_windows_pipe_server(
+        plan: PipeResponsePlan,
+    ) -> (String, oneshot::Receiver<String>) {
+        use interprocess::local_socket::traits::tokio::Listener as _;
+
+        let name = unique_test_pipe_name();
+        let (listener, pipe_name) = crate::extension_ipc::bind_pipe(&name).await.unwrap();
+        let (request_tx, request_rx) = oneshot::channel();
+        tokio::spawn(async move {
+            let mut stream = listener.accept().await.unwrap();
+            let mut bytes = Vec::new();
+            let mut buffer = [0_u8; 4096];
+            loop {
+                let read = stream.read(&mut buffer).await.unwrap_or(0);
+                if read == 0 {
+                    break;
+                }
+                bytes.extend_from_slice(&buffer[..read]);
+                let Some(header_end) = bytes.windows(4).position(|window| window == b"\r\n\r\n")
+                else {
+                    continue;
+                };
+                let headers = String::from_utf8_lossy(&bytes[..header_end + 4]);
+                let content_length = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                if bytes.len() >= header_end + 4 + content_length {
+                    break;
+                }
+            }
+            let _ = request_tx.send(String::from_utf8_lossy(&bytes).into_owned());
+            if plan.delay_ms > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(plan.delay_ms)).await;
+            }
+            for part in plan.parts {
+                let _ = stream.write_all(&part).await;
+                let _ = stream.flush().await;
+            }
+            if plan.stall_after_ms > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(plan.stall_after_ms)).await;
+            }
+            let _ = stream.shutdown().await;
+        });
+        (pipe_name, request_rx)
+    }
+
+    #[cfg(windows)]
+    fn trusted_request(id: &str) -> RuntimeRequest {
+        let mut request = request(id);
+        request.trace = Some(serde_json::Map::from_iter([(
+            "webchat_control_grants".to_owned(),
+            json!([{
+                "endpoint_ref": "be_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "provider": "chatgpt",
+                "account_ref": "br_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            }]),
+        )]));
+        request
+    }
+
+    #[cfg(windows)]
+    fn transport_for_pipe(
+        pipe_name: String,
+        max_frame_bytes: usize,
+        timeout_ms: u64,
+    ) -> LocalMcpTransport {
+        let mut config = LocalMcpConfig::new("token-test", "sha256:test");
+        config.trusted_ipc_socket = Some(std::path::PathBuf::from(pipe_name));
+        config.runtime_generation = Some("rust-test".to_owned());
+        config.default_timeout_ms = timeout_ms;
+        config.max_timeout_ms = timeout_ms;
+        config.max_frame_bytes = max_frame_bytes;
+        LocalMcpTransport::new(config).unwrap()
+    }
+
     fn transport_for(endpoint: String) -> LocalMcpTransport {
         let mut config = LocalMcpConfig::new("token-test", "sha256:test");
         config.endpoint = endpoint;
@@ -2136,6 +2277,258 @@ mod tests {
                 ..
             } if code == super::code::BAD_REQUEST
         ));
+    }
+
+    /// user local runtime caller | Given same-user Windows named pipe responses with chunked, SSE, or mismatched-generation framing | When the link dispatches trusted requests | Then it decodes the HTTP response correctly and withholds generation mismatches
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_trusted_ipc_parses_chunked_and_sse_and_fences_generation() {
+        let response_body =
+            json!({"jsonrpc": "2.0", "id": "local-1", "result": {"ok": true}}).to_string();
+        let mid = response_body.len() / 2;
+        let mut chunked = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Herdr-Runtime-Generation: rust-test\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".to_vec();
+        for part in [
+            &response_body.as_bytes()[..mid],
+            &response_body.as_bytes()[mid..],
+        ] {
+            chunked.extend_from_slice(format!("{:x}\r\n", part.len()).as_bytes());
+            chunked.extend_from_slice(part);
+            chunked.extend_from_slice(b"\r\n");
+        }
+        chunked.extend_from_slice(b"0\r\n\r\n");
+        let (pipe_name, request_rx) = spawn_windows_pipe_server(PipeResponsePlan {
+            delay_ms: 0,
+            parts: vec![chunked],
+            stall_after_ms: 0,
+        })
+        .await;
+        let transport = transport_for_pipe(pipe_name, 16 * 1024 * 1024, 5000);
+        let outcome = transport
+            .dispatch_request(trusted_request("pipe-chunked"))
+            .await;
+        assert_eq!(
+            outcome,
+            RuntimeToolResult::Success {
+                result: Some(json!({"ok": true}))
+            }
+        );
+        let raw_request = request_rx.await.unwrap();
+        let lowered = raw_request.to_ascii_lowercase();
+        assert!(lowered.starts_with("post /mcp http/1.1"));
+        assert!(lowered.contains("x-herdr-edge-expected-runtime-generation: rust-test"));
+        assert!(
+            !lowered
+                .lines()
+                .any(|line| line.starts_with("authorization:")),
+            "trusted Windows IPC must not carry the workstation bearer header"
+        );
+
+        let sse_body =
+            "data: {\"jsonrpc\":\"2.0\",\"id\":\"local-1\",\"result\":{\"ok\":true}}\n\n";
+        let sse = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nX-Herdr-Runtime-Generation: rust-test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse_body}",
+            sse_body.len()
+        )
+        .into_bytes();
+        let (pipe_name, _) = spawn_windows_pipe_server(PipeResponsePlan {
+            delay_ms: 0,
+            parts: vec![sse],
+            stall_after_ms: 0,
+        })
+        .await;
+        let transport = transport_for_pipe(pipe_name, 16 * 1024 * 1024, 5000);
+        assert_eq!(
+            transport
+                .dispatch_request(trusted_request("pipe-sse"))
+                .await,
+            RuntimeToolResult::Success {
+                result: Some(json!({"ok": true}))
+            }
+        );
+
+        let mismatch_body =
+            json!({"jsonrpc": "2.0", "id": "local-1", "result": {"served_by": "candidate"}})
+                .to_string();
+        let mismatch = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Herdr-Runtime-Generation: rust-candidate\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{mismatch_body}",
+            mismatch_body.len()
+        )
+        .into_bytes();
+        let (pipe_name, _) = spawn_windows_pipe_server(PipeResponsePlan {
+            delay_ms: 0,
+            parts: vec![mismatch],
+            stall_after_ms: 0,
+        })
+        .await;
+        let transport = transport_for_pipe(pipe_name, 16 * 1024 * 1024, 5000);
+        let outcome = transport
+            .dispatch_request(trusted_request("pipe-mismatch"))
+            .await;
+        assert!(matches!(
+            outcome,
+            RuntimeToolResult::Failure {
+                ref code,
+                retryable: false,
+                ref details,
+                ..
+            } if code == super::code::RUNTIME_GENERATION_MISMATCH
+                && details == &Some(json!({
+                    "expected_generation": "rust-test",
+                    "observed_generation": "rust-candidate",
+                }))
+        ));
+    }
+
+    /// user local runtime caller | Given a stalled, disconnected, malformed, or oversized Windows named pipe response | When the link dispatches under its request deadline | Then it times out or returns bounded response failures without hanging
+    /// End to end over a real named pipe: the configured identity is a full
+    /// Windows path (illegal as a pipe name), the server binds the derived
+    /// pipe with its current-user DACL behind the bounded frame validator,
+    /// and the Link client derives the same name and dispatches through it.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_trusted_ipc_end_to_end_from_windows_path_identity() {
+        use axum::routing::post;
+        use axum::{Json, Router};
+
+        let socket_path = std::env::temp_dir()
+            .join(format!("herdr-mcp-e2e-{}", std::process::id()))
+            .join("extension.sock");
+        let pipe_name =
+            crate::extension_ipc::trusted_ipc_pipe_name_for(Some(socket_path.as_path()));
+        assert!(!pipe_name.contains('\\'));
+        let (listener, returned_name) = crate::extension_ipc::bind_pipe(&pipe_name).await.unwrap();
+        assert_eq!(returned_name, pipe_name);
+        let bounded = crate::extension_ipc::BoundedExtensionIpcListener::new(
+            listener,
+            crate::extension_ipc::EXTENSION_IPC_FRAME_TIMEOUT,
+            pipe_name,
+        )
+        .unwrap();
+        let app = Router::new().route(
+            "/mcp",
+            post(|headers: axum::http::HeaderMap| async move {
+                assert!(headers.contains_key("x-herdr-edge-webchat-control-grants"));
+                assert!(!headers.contains_key(axum::http::header::AUTHORIZATION));
+                (
+                    [("x-herdr-runtime-generation", "rust-test")],
+                    Json(json!({"jsonrpc": "2.0", "id": "local-1", "result": {"ok": true}})),
+                )
+            }),
+        );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(bounded, app).await;
+        });
+        let mut config = LocalMcpConfig::new("token-test", "sha256:test");
+        config.trusted_ipc_socket = Some(socket_path);
+        config.runtime_generation = Some("rust-test".to_owned());
+        config.default_timeout_ms = 5000;
+        config.max_timeout_ms = 5000;
+        let transport = LocalMcpTransport::new(config).unwrap();
+        let outcome = transport
+            .dispatch_request(trusted_request("pipe-e2e"))
+            .await;
+        server.abort();
+        assert_eq!(
+            outcome,
+            RuntimeToolResult::Success {
+                result: Some(json!({"ok": true}))
+            }
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_trusted_ipc_enforces_deadline_disconnect_and_response_bound() {
+        let (pipe_name, request_rx) = spawn_windows_pipe_server(PipeResponsePlan {
+            delay_ms: 0,
+            parts: vec![],
+            stall_after_ms: 2000,
+        })
+        .await;
+        let transport = transport_for_pipe(pipe_name, 16 * 1024 * 1024, 40);
+        let mut req = trusted_request("pipe-timeout");
+        req.timeout_ms = None;
+        let started = tokio::time::Instant::now();
+        let outcome = transport.dispatch_request(req).await;
+        assert!(matches!(
+            outcome,
+            RuntimeToolResult::Failure {
+                ref code,
+                retryable: true,
+                ..
+            } if code == super::code::TIMEOUT
+        ));
+        assert!(started.elapsed() < std::time::Duration::from_millis(500));
+        let _ = request_rx.await.unwrap();
+
+        let partial = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Herdr-Runtime-Generation: rust-test\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{\"jsonrpc\":\"2.0\"".to_vec();
+        let (pipe_name, _) = spawn_windows_pipe_server(PipeResponsePlan {
+            delay_ms: 0,
+            parts: vec![partial],
+            stall_after_ms: 0,
+        })
+        .await;
+        let transport = transport_for_pipe(pipe_name, 16 * 1024 * 1024, 1000);
+        let outcome = transport
+            .dispatch_request(trusted_request("pipe-disconnect"))
+            .await;
+        assert!(
+            matches!(
+                outcome,
+                RuntimeToolResult::Failure { ref code, .. }
+                    if code == super::code::MALFORMED_RESPONSE
+                        || code == super::code::UNREACHABLE
+            ),
+            "unexpected disconnect outcome: {outcome:?}"
+        );
+
+        let large_body =
+            json!({"jsonrpc": "2.0", "id": "local-1", "result": {"large": "x".repeat(600)}})
+                .to_string();
+        let large = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Herdr-Runtime-Generation: rust-test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{large_body}",
+            large_body.len()
+        )
+        .into_bytes();
+        let (pipe_name, _) = spawn_windows_pipe_server(PipeResponsePlan {
+            delay_ms: 0,
+            parts: vec![large],
+            stall_after_ms: 0,
+        })
+        .await;
+        let transport = transport_for_pipe(pipe_name, 256, 1000);
+        let outcome = transport
+            .dispatch_request(trusted_request("pipe-large"))
+            .await;
+        assert!(matches!(
+            outcome,
+            RuntimeToolResult::Failure {
+                ref code,
+                retryable: false,
+                ..
+            } if code == super::code::RESPONSE_TOO_LARGE
+        ));
+
+        let malformed_chunk = b"HTTP/1.1 200 OK\r\nX-Herdr-Runtime-Generation: rust-test\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nzz\r\nbad\r\n0\r\n\r\n".to_vec();
+        let (pipe_name, _) = spawn_windows_pipe_server(PipeResponsePlan {
+            delay_ms: 0,
+            parts: vec![malformed_chunk],
+            stall_after_ms: 0,
+        })
+        .await;
+        let transport = transport_for_pipe(pipe_name, 16 * 1024 * 1024, 1000);
+        let outcome = transport
+            .dispatch_request(trusted_request("pipe-bad-chunk"))
+            .await;
+        assert!(
+            matches!(
+                outcome,
+                RuntimeToolResult::Failure { ref code, .. }
+                    if code == super::code::MALFORMED_RESPONSE
+                        || code == super::code::UNREACHABLE
+            ),
+            "unexpected malformed chunk outcome: {outcome:?}"
+        );
     }
 
     #[tokio::test]

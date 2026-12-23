@@ -536,6 +536,15 @@ fn is_generation_rollback_available(paths: &WindowsPaths) -> bool {
     )
 }
 
+/// Trusted extension IPC identity for the managed Windows runtime. The
+/// runtime binds a named pipe whose name is derived from this path (a full
+/// Windows path is not itself a legal pipe name), and the Link client
+/// derives the same name from the discovered config directory, so both
+/// sides must agree on `config_dir/extension.sock` exactly as on Unix.
+fn extension_ipc_socket_path(config_dir: &Path) -> PathBuf {
+    config_dir.join("extension.sock")
+}
+
 pub fn prepare_candidate_environment(port: u16) -> Result<(), String> {
     if env::var_os("HERDR_MCP_TOKEN").is_some() {
         return Ok(());
@@ -554,6 +563,9 @@ pub fn prepare_candidate_environment(port: u16) -> Result<(), String> {
         // profile (`current`) and the skill network (enabled) instead of a
         // manufactured `epoch2` / `1` pin.
         env::set_var("HERDR_SOCKET_PATH", &paths.herdr_socket);
+        // HERDR_EXTENSION_IPC_SOCKET is set by the service manager when it
+        // spawns the managed host, not here: a standalone candidate must not
+        // claim the production trusted pipe.
         env::set_var("HERDR_MCP_RUNTIME_GENERATION", generation);
         env::set_var("HERDR_MCP_SERVICE_IMPL", IMPLEMENTATION);
     }
@@ -2274,8 +2286,16 @@ fn start_managed_process(
     }
     if kind == HOST_KIND {
         command.env(SERVICE_LAYOUT_ENV_KEY, ServiceLayout::SingleHostV1.as_str());
+        // Without this the managed runtime never binds the trusted local
+        // IPC pipe, and every Edge-relayed request carrying WebChat identity
+        // headers fails before reaching the runtime.
+        command.env(
+            "HERDR_EXTENSION_IPC_SOCKET",
+            extension_ipc_socket_path(&paths.config_dir),
+        );
     } else {
         command.env_remove(SERVICE_LAYOUT_ENV_KEY);
+        command.env_remove("HERDR_EXTENSION_IPC_SOCKET");
     }
     let mut child = command
         .spawn()
@@ -3188,6 +3208,18 @@ fn print_json(value: &Value) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extension_ipc_socket_path_matches_link_discovery() {
+        // The Link client derives the trusted pipe name from
+        // `config_dir/extension.sock`; the service manager must hand the
+        // runtime the identical identity via HERDR_EXTENSION_IPC_SOCKET.
+        let config_dir = Path::new(r"C:\Users\tester\AppData\Roaming\herdr-mcp");
+        assert_eq!(
+            extension_ipc_socket_path(config_dir),
+            config_dir.join("extension.sock")
+        );
+    }
 
     #[test]
     fn migration_snapshot_restore_preserves_artifact_bytes() {
