@@ -724,7 +724,7 @@ checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
 
 [[package]]
 name = "herdr-mcp"
-version = "1.7.1"
+version = "1.7.2"
 dependencies = [
  "axum",
  "base64",
@@ -1042,8 +1042,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6cb02ffbf25e8ef0f4a95bff054eef75f6d1bf16919474cf2caa63b21997478a"
 dependencies = [
  "doctest-file",
+ "futures-core",
  "libc",
  "recvmsg",
+ "tokio",
  "widestring",
  "windows-sys 0.61.2",
 ]

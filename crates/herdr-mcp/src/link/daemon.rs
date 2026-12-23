@@ -1028,6 +1028,62 @@ fn managed_single_host_app_generation(
 /// `runtime/generations/rust-*/herdr-mcp` layout and the macOS
 /// `single_host_app_v1` stable `Herdr MCP.app` bundle layout verified against
 /// `<config_dir>/runtime/app-layout.json`.
+/// Windows managed layout: `runtime/current` is a real directory holding a
+/// copy of the active image plus a `generation` marker file, not a symlink
+/// into `runtime/generations/rust-*`. The direct layout check therefore
+/// never matches on Windows and the in-process host Link used to reserve
+/// the `local-mcp-active` placeholder while the dispatch fence compared
+/// against the exact `rust-*` generation, failing every remote request
+/// with `runtime_generation_superseded_before_dispatch`. Accept the marker
+/// only when the running image really is `runtime/current/herdr-mcp.exe`,
+/// the marker is a valid managed generation id, any explicit env
+/// generation agrees, and the generation directory holds a byte-identical
+/// image (same SHA-256), so an unmanaged binary cannot claim a generation.
+fn managed_windows_current_generation(
+    executable: &Path,
+    config_dir: &Path,
+    env_generation: Option<&str>,
+) -> Option<String> {
+    let canonical_exe = std::fs::canonicalize(executable).ok()?;
+    let current_dir = config_dir.join("runtime").join("current");
+    let canonical_current_exe =
+        std::fs::canonicalize(current_dir.join("herdr-mcp.exe")).ok()?;
+    if canonical_exe != canonical_current_exe
+        || !std::fs::symlink_metadata(&canonical_exe).is_ok_and(|metadata| metadata.is_file())
+    {
+        return None;
+    }
+    let generation = std::fs::read_to_string(current_dir.join("generation")).ok()?;
+    let generation = generation.trim();
+    if !is_valid_managed_generation_id(generation) {
+        return None;
+    }
+    if let Some(env_gen) = env_generation
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        && env_gen != generation
+    {
+        return None;
+    }
+    let generation_exe = config_dir
+        .join("runtime")
+        .join("generations")
+        .join(generation)
+        .join("herdr-mcp.exe");
+    let canonical_generation_exe = std::fs::canonicalize(&generation_exe).ok()?;
+    if !std::fs::symlink_metadata(&canonical_generation_exe)
+        .is_ok_and(|metadata| metadata.is_file())
+    {
+        return None;
+    }
+    let current_sha = crate::windows_rollback::file_sha256(&canonical_exe).ok()?;
+    let generation_sha = crate::windows_rollback::file_sha256(&canonical_generation_exe).ok()?;
+    if current_sha != generation_sha {
+        return None;
+    }
+    Some(generation.to_owned())
+}
+
 pub(crate) fn managed_host_generation_for_config(
     executable: &Path,
     config_dir: &Path,
@@ -1036,6 +1092,11 @@ pub(crate) fn managed_host_generation_for_config(
     let direct = managed_host_generation(executable);
     if direct != DEFAULT_RUNTIME_GENERATION {
         return direct;
+    }
+    if let Some(generation) =
+        managed_windows_current_generation(executable, config_dir, env_generation)
+    {
+        return generation;
     }
     managed_single_host_app_generation(executable, config_dir, env_generation)
         .unwrap_or_else(|| DEFAULT_RUNTIME_GENERATION.to_owned())
@@ -2552,6 +2613,54 @@ mod tests {
         std::fs::write(&wrong_name, b"image").unwrap();
         assert_eq!(
             managed_host_generation(&wrong_name),
+            DEFAULT_RUNTIME_GENERATION
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Windows layout regression: `runtime/current` is a directory copy with
+    /// a `generation` marker, so the host must capture the exact `rust-*`
+    /// generation instead of reserving the `local-mcp-active` placeholder.
+    #[test]
+    fn managed_host_generation_windows_current_directory_layout() {
+        let root = std::env::temp_dir().join(format!(
+            "herdr-windows-generation-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        let current_dir = root.join("runtime").join("current");
+        let generation_dir = root
+            .join("runtime")
+            .join("generations")
+            .join("rust-abc123");
+        std::fs::create_dir_all(&current_dir).unwrap();
+        std::fs::create_dir_all(&generation_dir).unwrap();
+        let current_exe = current_dir.join("herdr-mcp.exe");
+        std::fs::write(&current_exe, b"image").unwrap();
+        std::fs::write(generation_dir.join("herdr-mcp.exe"), b"image").unwrap();
+        std::fs::write(current_dir.join("generation"), "rust-abc123\n").unwrap();
+
+        assert_eq!(
+            managed_host_generation_for_config(&current_exe, &root, None),
+            "rust-abc123"
+        );
+        assert_eq!(
+            managed_host_generation_for_config(&current_exe, &root, Some("rust-abc123")),
+            "rust-abc123"
+        );
+        // An explicit env generation that disagrees is never adopted.
+        assert_eq!(
+            managed_host_generation_for_config(&current_exe, &root, Some("rust-other")),
+            DEFAULT_RUNTIME_GENERATION
+        );
+        // A current image that differs from the generation image is refused.
+        std::fs::write(&current_exe, b"tampered").unwrap();
+        assert_eq!(
+            managed_host_generation_for_config(&current_exe, &root, None),
             DEFAULT_RUNTIME_GENERATION
         );
 
