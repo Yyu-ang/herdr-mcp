@@ -4009,11 +4009,11 @@ impl Drop for ToolCallCapture<'_, '_> {
             ) else {
                 return;
             };
-            // This drop runs after the tool output is computed, so this
-            // thread does not hold the store lock; a normal lock avoids
-            // try_lock silently dropping events. Poisoned locks (a caller
-            // panicked while holding the store) stay ignored as before.
-            if let Ok(store) = self.context.state_store.lock() {
+            // HTTP and tailnet runtimes own a cancellation handle and outlive
+            // the request. Short-lived CLI dispatches still flush before exit.
+            if self.context.request_cancellation.is_some() {
+                crate::work_capture::enqueue_event(self.context.state_store, event);
+            } else if let Ok(store) = self.context.state_store.lock() {
                 let _ = store.append_work_event(&event);
             }
         }));

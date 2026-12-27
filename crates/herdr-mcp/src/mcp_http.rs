@@ -5454,7 +5454,11 @@ async fn post_mcp(
             caller_transport_is_relay,
         };
         let response = handle_mcp_and_record_progress(&blocking_state, &blocking_request, &context);
-        (response, dispatch_started_ms)
+        (
+            response,
+            dispatch_started_ms,
+            crate::observability::connect_ms(),
+        )
     })
     .await
     {
@@ -5465,7 +5469,7 @@ async fn post_mcp(
             );
         }
     };
-    let (response, dispatch_started_ms) = match handled {
+    let (response, dispatch_started_ms, connect_ms) = match handled {
         Ok(handled) => handled,
         Err(_) => {
             return json_response(
@@ -5489,7 +5493,6 @@ async fn post_mcp(
     // is recorded.
     let finished_ms = epoch_ms();
     let queue_ms = dispatch_started_ms.saturating_sub(started_at_ms);
-    let connect_ms = crate::observability::connect_ms();
     let execute_ms = finished_ms
         .saturating_sub(dispatch_started_ms)
         .saturating_sub(connect_ms);
@@ -7319,7 +7322,11 @@ mod tests {
                     "params": {"name": "herdr_methods", "arguments": {}}
                 })
             };
+            // Simulate unrelated admission time on the async caller's thread.
+            crate::observability::add_connect_ms(u64::MAX);
             let local = post_mcp_payload(&app, call(922), Vec::new()).await;
+            crate::observability::reset_connect_ms();
+            assert_ne!(local["result"]["timing_ms"]["connect"], json!(u64::MAX));
             let result = &local["result"];
             assert_eq!(result["transport"], json!("local"), "{local}");
             assert!(result["timing_ms"]["queue"].is_u64(), "{local}");

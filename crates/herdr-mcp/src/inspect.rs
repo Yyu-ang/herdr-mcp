@@ -60,6 +60,8 @@ pub fn inspect_core_with_selection(
         });
     }
 
+    // Ping has its own shorter limit, but elapsed ping time also counts against the snapshot.
+    let deadline = std::time::Instant::now() + snapshot::SNAPSHOT_TIMEOUT;
     let pong = match client.ping() {
         Ok(value) => value,
         Err(error) => {
@@ -79,7 +81,7 @@ pub fn inspect_core_with_selection(
             source: SnapshotSource::Cache,
         }
     } else {
-        match snapshot::fetch(client) {
+        match snapshot::fetch_until(client, deadline) {
             Ok(result) => result,
             Err(error) => {
                 return json!({
@@ -108,7 +110,7 @@ pub fn inspect_core_with_selection(
             (inventory, scanned)
         })
         .unwrap_or_default();
-    let cli_probe = herdr_native::probe_cli();
+    let cli_probe = herdr_native::probe_cli_until(deadline);
     let mut output = project_snapshot(
         &snapshot_result.value,
         &pong,

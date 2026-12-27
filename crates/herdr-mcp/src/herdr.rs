@@ -134,10 +134,6 @@ impl HerdrClient {
         if self.detached {
             return Err(Self::detached_error());
         }
-        // Unix bounds connect and every write/read step by `deadline`; Windows
-        // checks `deadline` before connect and before write/read steps, while
-        // unbounded named-pipe connect and blocking I/O remain a pre-existing
-        // limitation of `main`.
         let max_deadline = Instant::now() + MAX_RPC_TIMEOUT;
         call_socket(
             &self.socket_path,
@@ -202,23 +198,27 @@ impl DeadlineIo for std::os::unix::net::UnixStream {
 }
 
 #[cfg(windows)]
-impl DeadlineIo for interprocess::local_socket::Stream {
-    fn arm_write_timeout(&self, timeout: Duration) -> std::io::Result<()> {
-        use interprocess::local_socket::traits::Stream as _;
+type WindowsRpcPipe = interprocess::os::windows::named_pipe::DuplexPipeStream<
+    interprocess::os::windows::named_pipe::pipe_mode::Bytes,
+>;
 
-        match self.set_send_timeout(Some(timeout.max(Duration::from_micros(1)))) {
-            Err(error) if error.kind() == std::io::ErrorKind::Unsupported => Ok(()),
-            other => other,
-        }
+// RPC pipes use PIPE_NOWAIT; the common loops check the deadline between attempts.
+#[cfg(windows)]
+impl DeadlineIo for WindowsRpcPipe {
+    fn arm_write_timeout(&self, _: Duration) -> std::io::Result<()> {
+        Ok(())
     }
-
     fn arm_read_timeout(&self, timeout: Duration) -> std::io::Result<()> {
-        use interprocess::local_socket::traits::Stream as _;
-
-        match self.set_recv_timeout(Some(timeout.max(Duration::from_micros(1)))) {
-            Err(error) if error.kind() == std::io::ErrorKind::Unsupported => Ok(()),
-            other => other,
+        // interprocess maps ERROR_NO_DATA to EOF on an idle nonblocking pipe.
+        let deadline = Instant::now() + timeout;
+        while crate::events::pipe_available(self)? == Some(0) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(std::io::ErrorKind::TimedOut.into());
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(1)));
         }
+        Ok(())
     }
 }
 
@@ -407,10 +407,7 @@ fn call_socket(
     method: &str,
     params: Value,
 ) -> Result<Value, HerdrError> {
-    // Pre-existing limitation from `main`: `interprocess` named-pipe connect
-    // and blocking I/O do not support OS-level timeouts on Windows. We still
-    // enforce `deadline` before connect, after connect/before write, and
-    // around write/read steps in `call_stream` rather than failing closed.
+    use interprocess::ConnectWaitMode;
     if deadline.saturating_duration_since(Instant::now()).is_zero() {
         return Err(timeout_error(
             socket_path,
@@ -418,17 +415,20 @@ fn call_socket(
             HerdrSendPhase::BeforeWrite,
         ));
     }
-    let mut stream = connect_windows_local_stream(socket_path)
+    // LocalSocket::connect ignores wait_mode on Windows. Use the same local
+    // namespace directly so a saturated listener cannot park a worker forever.
+    let mut stream = WindowsRpcPipe::connect_by_path_with_wait_mode(
+        format!(r"\\.\pipe\{}", socket_path.display()),
+        ConnectWaitMode::Timeout(deadline.saturating_duration_since(Instant::now())),
+    )
+    .map_err(|error| io_error(error, socket_path, HerdrSendPhase::BeforeWrite))?;
+    stream
+        .set_nonblocking(true)
         .map_err(|error| io_error(error, socket_path, HerdrSendPhase::BeforeWrite))?;
-    if deadline.saturating_duration_since(Instant::now()).is_zero() {
-        return Err(timeout_error(
-            socket_path,
-            "connect timed out",
-            HerdrSendPhase::BeforeWrite,
-        ));
-    }
-
-    call_stream(&mut stream, socket_path, method, params, deadline)
+    let result = call_stream(&mut stream, socket_path, method, params, deadline);
+    // Never leave a timed-out RPC in interprocess's background flush pool.
+    stream.evade_limbo();
+    result
 }
 
 fn call_stream(
@@ -496,6 +496,13 @@ fn write_all_with_deadline(
             .arm_write_timeout(remaining)
             .map_err(|error| io_error(error, socket_path, phase))?;
         match stream.write(&encoded[written..]) {
+            #[cfg(windows)]
+            Ok(0) => {
+                // A byte-mode nonblocking pipe may accept no bytes when full.
+                std::thread::sleep(remaining.min(Duration::from_millis(1)));
+                continue;
+            }
+            #[cfg(not(windows))]
             Ok(0) => {
                 return Err(HerdrError::after_write(
                     "socket_error",
@@ -625,6 +632,70 @@ fn io_error(error: std::io::Error, socket_path: &Path, send_phase: HerdrSendPhas
         message: format!("{}: {error}", socket_path.display()),
         send_phase,
     }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn windows_stalled_reply_observes_deadline_without_replaying_input() {
+    use interprocess::local_socket::{GenericNamespaced, ListenerOptions, prelude::*};
+    use std::io::{BufRead, BufReader};
+    use std::sync::mpsc;
+
+    let name = format!("herdr-rpc-deadline-{}", std::process::id());
+    let listener = ListenerOptions::new()
+        .name(name.as_str().to_ns_name::<GenericNamespaced>().unwrap())
+        .create_sync()
+        .unwrap();
+    let (release, wait) = mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let mut stream = BufReader::new(listener.accept().unwrap());
+        let mut line = String::new();
+        stream.read_line(&mut line).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&line).unwrap()["method"],
+            "pane.send_keys"
+        );
+        wait.recv_timeout(Duration::from_secs(3)).unwrap();
+    });
+    let started = Instant::now();
+    let error = HerdrClient::new(name)
+        .call_with_timeout("pane.send_keys", json!({}), Duration::from_millis(150))
+        .unwrap_err();
+    release.send(()).unwrap();
+    server.join().unwrap();
+    assert_eq!(error.code, "timeout");
+    assert_eq!(error.send_phase, HerdrSendPhase::AfterWriteStarted);
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn windows_rpc_reads_full_reply_across_pipe_chunks() {
+    use interprocess::local_socket::{GenericNamespaced, ListenerOptions, prelude::*};
+    use std::io::{BufRead, BufReader};
+
+    let name = format!("herdr-rpc-chunks-{}", std::process::id());
+    let listener = ListenerOptions::new()
+        .name(name.as_str().to_ns_name::<GenericNamespaced>().unwrap())
+        .create_sync()
+        .unwrap();
+    let server = std::thread::spawn(move || {
+        let mut stream = BufReader::new(listener.accept().unwrap());
+        let mut line = String::new();
+        stream.read_line(&mut line).unwrap();
+        let request: Value = serde_json::from_str(&line).unwrap();
+        writeln!(
+            stream.get_mut(),
+            "{}",
+            json!({"id": request["id"], "result": "x".repeat(65_536)})
+        )
+        .unwrap();
+    });
+    let result = HerdrClient::new(name)
+        .call_with_timeout("ping", json!({}), Duration::from_secs(2))
+        .unwrap();
+    server.join().unwrap();
+    assert_eq!(result.as_str().unwrap().len(), 65_536);
 }
 
 #[cfg(all(test, unix))]

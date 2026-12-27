@@ -3,7 +3,7 @@ use semver::Version;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const REMOTE_CMD_TIMEOUT: Duration = Duration::from_secs(30);
@@ -548,17 +548,24 @@ pub(crate) struct HerdrCliProbe {
 }
 
 pub(crate) fn probe_cli() -> HerdrCliProbe {
+    probe_cli_until(Instant::now() + PROBE_TIMEOUT * 3)
+}
+
+pub(crate) fn probe_cli_until(deadline: Instant) -> HerdrCliProbe {
+    if Instant::now() >= deadline {
+        return HerdrCliProbe::default();
+    }
     let Some(binary) = discover_binary() else {
         return HerdrCliProbe::default();
     };
 
-    let cli_version = run_text(&binary, &["--version"])
+    let cli_version = run_text(&binary, &["--version"], deadline)
         .and_then(|text| first_nonempty_line(&text).map(str::to_owned));
-    let help = run_text(&binary, &["--help"]);
+    let help = run_text(&binary, &["--help"], deadline);
     let machine_forwarding = help.as_deref().map(machine_forwarding_from_help);
 
     let (saved_machine_count, saved_machines) = if machine_forwarding == Some(true) {
-        machine_inventory(&binary)
+        machine_inventory(&binary, deadline)
     } else {
         (None, None)
     };
@@ -614,11 +621,14 @@ fn discover_binary() -> Option<PathBuf> {
     crate::workstation::find_herdr_executable()
 }
 
-fn run_text(binary: &Path, args: &[&str]) -> Option<String> {
+fn run_text(binary: &Path, args: &[&str], deadline: Instant) -> Option<String> {
+    let remaining = deadline.checked_duration_since(Instant::now())?;
+
     let mut command = Command::new(binary);
     command.args(args);
     let output =
-        child_process::run_bounded_output(&mut command, PROBE_TIMEOUT, MAX_OUTPUT).ok()??;
+        child_process::run_bounded_output(&mut command, remaining.min(PROBE_TIMEOUT), MAX_OUTPUT)
+            .ok()??;
     if !output.status.success() || output.truncated {
         return None;
     }
@@ -629,8 +639,8 @@ fn run_text(binary: &Path, args: &[&str]) -> Option<String> {
     Some(text)
 }
 
-fn machine_inventory(binary: &Path) -> (Option<usize>, Option<Vec<Value>>) {
-    let Some(text) = run_text(binary, &["machine", "list", "--json"]) else {
+fn machine_inventory(binary: &Path, deadline: Instant) -> (Option<usize>, Option<Vec<Value>>) {
+    let Some(text) = run_text(binary, &["machine", "list", "--json"], deadline) else {
         return (None, None);
     };
     let Ok(Value::Array(entries)) = serde_json::from_str::<Value>(&text) else {
@@ -671,6 +681,14 @@ fn machine_forwarding_from_help(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expired_probe_budget_omits_unverified_cli_metadata() {
+        let probe = probe_cli_until(Instant::now());
+        assert!(probe.cli_version.is_none());
+        assert!(probe.saved_machines.is_none());
+        assert!(probe.machine_forwarding.is_none());
+    }
 
     #[test]
     fn cli_new_server_old_is_restart_pending() {

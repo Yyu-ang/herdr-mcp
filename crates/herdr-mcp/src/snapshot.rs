@@ -2,9 +2,9 @@ use crate::herdr::{HerdrClient, HerdrError};
 use serde_json::{Map, Value, json};
 #[cfg(test)]
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(8);
+pub(crate) const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(8);
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum SnapshotSource {
@@ -37,10 +37,17 @@ struct LiveCollections {
 }
 
 pub fn fetch(client: &HerdrClient) -> Result<SnapshotResult, String> {
-    match client.call_with_timeout("session.snapshot", json!({}), SNAPSHOT_TIMEOUT) {
+    fetch_until(client, Instant::now() + SNAPSHOT_TIMEOUT)
+}
+
+pub(crate) fn fetch_until(
+    client: &HerdrClient,
+    deadline: Instant,
+) -> Result<SnapshotResult, String> {
+    match client.call_with_deadline("session.snapshot", json!({}), deadline) {
         Ok(result) => {
             let raw = result.get("snapshot").cloned().unwrap_or(result);
-            let value = reconcile_with_lists(client, raw);
+            let value = reconcile_with_lists(client, raw, deadline);
             Ok(SnapshotResult {
                 value,
                 source: SnapshotSource::Snapshot,
@@ -50,10 +57,10 @@ pub fn fetch(client: &HerdrClient) -> Result<SnapshotResult, String> {
         // list either: retrying `workspace.list` would only spend a second
         // failed connect per backoff round. Report the transport error at once
         // and let the caller's own backoff decide when to try again.
-        Err(snapshot_error) if transport_absent(&snapshot_error) => {
+        Err(snapshot_error) if transport_absent(&snapshot_error) || Instant::now() >= deadline => {
             Err(format!("session.snapshot unavailable: {snapshot_error}"))
         }
-        Err(snapshot_error) => match assemble_from_lists(client) {
+        Err(snapshot_error) => match assemble_from_lists(client, deadline) {
             Some(value) => Ok(SnapshotResult {
                 value,
                 source: SnapshotSource::Lists,
@@ -91,16 +98,16 @@ fn list_fallback_attempts_slot()
     SLOT.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
-fn reconcile_with_lists(client: &HerdrClient, snapshot: Value) -> Value {
+fn reconcile_with_lists(client: &HerdrClient, snapshot: Value, deadline: Instant) -> Value {
     let mut output = snapshot.as_object().cloned().unwrap_or_default();
-    let live = fetch_live_collections(client);
+    let live = fetch_live_collections(client, deadline);
     replace_array(&mut output, "workspaces", live.workspaces);
     replace_array(&mut output, "panes", live.panes);
     replace_array(&mut output, "agents", live.agents);
     Value::Object(output)
 }
 
-fn assemble_from_lists(client: &HerdrClient) -> Option<Value> {
+fn assemble_from_lists(client: &HerdrClient, deadline: Instant) -> Option<Value> {
     #[cfg(test)]
     {
         let mut attempts = list_fallback_attempts_slot()
@@ -110,21 +117,10 @@ fn assemble_from_lists(client: &HerdrClient) -> Option<Value> {
             .entry(client.socket_path().to_path_buf())
             .or_insert(0) += 1;
     }
-    let workspace_result = client
-        .call_with_timeout("workspace.list", json!({}), SNAPSHOT_TIMEOUT)
-        .ok()?;
-    let workspaces = array_field(&workspace_result, "workspaces").unwrap_or_default();
-
-    let panes = client
-        .call_with_timeout("pane.list", json!({}), SNAPSHOT_TIMEOUT)
-        .ok()
-        .and_then(|value| array_field(&value, "panes"))
-        .unwrap_or_default();
-    let agents = client
-        .call_with_timeout("agent.list", json!({}), SNAPSHOT_TIMEOUT)
-        .ok()
-        .and_then(|value| array_field(&value, "agents"))
-        .unwrap_or_default();
+    let live = fetch_live_collections(client, deadline);
+    let workspaces = live.workspaces?;
+    let panes = live.panes.unwrap_or_default();
+    let agents = live.agents.unwrap_or_default();
 
     if workspaces.is_empty() && panes.is_empty() && agents.is_empty() {
         return None;
@@ -138,23 +134,26 @@ fn assemble_from_lists(client: &HerdrClient) -> Option<Value> {
     }))
 }
 
-fn fetch_live_collections(client: &HerdrClient) -> LiveCollections {
+fn fetch_live_collections(client: &HerdrClient, deadline: Instant) -> LiveCollections {
+    if Instant::now() >= deadline {
+        return LiveCollections::default();
+    }
     std::thread::scope(|scope| {
         let workspaces = scope.spawn(|| {
             client
-                .call_with_timeout("workspace.list", json!({}), SNAPSHOT_TIMEOUT)
+                .call_with_deadline("workspace.list", json!({}), deadline)
                 .ok()
                 .and_then(|value| array_field(&value, "workspaces"))
         });
         let panes = scope.spawn(|| {
             client
-                .call_with_timeout("pane.list", json!({}), SNAPSHOT_TIMEOUT)
+                .call_with_deadline("pane.list", json!({}), deadline)
                 .ok()
                 .and_then(|value| array_field(&value, "panes"))
         });
         let agents = scope.spawn(|| {
             client
-                .call_with_timeout("agent.list", json!({}), SNAPSHOT_TIMEOUT)
+                .call_with_deadline("agent.list", json!({}), deadline)
                 .ok()
                 .and_then(|value| array_field(&value, "agents"))
         });
@@ -188,6 +187,18 @@ pub fn collection_count(snapshot: &Value, key: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expired_snapshot_budget_skips_fallback_and_preserves_snapshot() {
+        let socket = std::env::temp_dir().join("herdr-snapshot-expired-budget");
+        let client = HerdrClient::new(socket.clone());
+        let deadline = Instant::now();
+        let error = fetch_until(&client, deadline).unwrap_err();
+        assert!(error.contains("timed out"), "{error}");
+        assert_eq!(list_fallback_attempts(&socket), 0);
+        let raw = json!({"panes": [{"pane_id":"p1"}]});
+        assert_eq!(reconcile_with_lists(&client, raw.clone(), deadline), raw);
+    }
 
     #[test]
     fn replaces_authoritative_live_collections() {
