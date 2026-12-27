@@ -240,7 +240,7 @@ impl<T: LinkRuntimeTransport> LinkRunnerCore<T> {
                 return Ok(vec![self.immediate_error(
                     &request_id,
                     CODE_DUPLICATE_REQUEST,
-                    true,
+                    false,
                     "request already in flight",
                     DeliveryState::DeliveryUnknown,
                     now_ms,
@@ -399,7 +399,7 @@ impl<T: LinkRuntimeTransport> LinkRunnerCore<T> {
                 Ok(vec![self.immediate_error(
                     &request_id,
                     CODE_REQUEST_TIMEOUT,
-                    true,
+                    safe_to_repeat(&slot.request),
                     &format!(
                         "request exceeded {}ms local budget; execution state unknown",
                         slot.timeout_ms
@@ -421,13 +421,12 @@ impl<T: LinkRuntimeTransport> LinkRunnerCore<T> {
                 if slot.is_settled() {
                     return Ok(Vec::new());
                 }
-                let request_id = slot.request.request_id.clone();
                 if !slot.claim_settle() {
                     return Ok(Vec::new());
                 }
                 self.pending.drop_if_same(&slot);
                 Ok(vec![self.result_message(
-                    request_id,
+                    &slot.request,
                     result,
                     serving_generation,
                     now_ms,
@@ -453,9 +452,9 @@ impl<T: LinkRuntimeTransport> LinkRunnerCore<T> {
             outbound.push(self.immediate_error(
                 &request_id,
                 CODE_LINK_STOPPING,
-                true,
-                "link is shutting down",
-                DeliveryState::NotDelivered,
+                safe_to_repeat(&slot.request),
+                "link stopped while request was in flight",
+                DeliveryState::DeliveryUnknown,
                 now_ms,
                 None,
             ));
@@ -550,11 +549,12 @@ impl<T: LinkRuntimeTransport> LinkRunnerCore<T> {
 
     fn result_message(
         &self,
-        request_id: String,
+        request: &RuntimeRequest,
         result: RuntimeToolResult,
         serving_generation: String,
         now_ms: i64,
     ) -> RelayMessage {
+        let request_id = request.request_id.clone();
         match result {
             RuntimeToolResult::Success { result } => {
                 RelayMessage::ToolResult(build_tool_result_message(
@@ -573,6 +573,8 @@ impl<T: LinkRuntimeTransport> LinkRunnerCore<T> {
                 details,
             } => {
                 let delivery_state = runtime_failure_delivery_state(&code);
+                let retryable = retryable
+                    && (delivery_state == DeliveryState::NotDelivered || safe_to_repeat(request));
                 RelayMessage::ToolError(build_tool_error_message(
                     self.config.workstation_id.clone(),
                     request_id,
@@ -617,11 +619,41 @@ fn number(value: i64) -> Number {
     Number::from(value.max(0))
 }
 
+// A lost response never authorizes repeating a mutation, even when the
+// underlying transport classifies its own failure as transient.
+fn safe_to_repeat(request: &RuntimeRequest) -> bool {
+    match request.operation.as_str() {
+        "herdr_inspect" | "herdr_since" | "herdr_methods" | "herdr_skill" | "herdr_fs_image"
+        | "herdr_fs_list" | "herdr_fs_grep" | "herdr_fs_read" | "herdr_git" | "herdr_exec_read" => {
+            true
+        }
+        "herdr_call" => request
+            .arguments
+            .as_ref()
+            .and_then(|args| args.get("method"))
+            .and_then(Value::as_str)
+            .is_some_and(|method| {
+                crate::schema::method_is_read_only(method)
+                    || crate::mcp::is_read_only_client_request_method(method)
+            }),
+        _ => false,
+    }
+}
+
 fn runtime_failure_delivery_state(code: &str) -> DeliveryState {
+    use super::local_mcp::code as local;
     match code {
         "runtime_generation_superseded_before_dispatch"
         | "runtime_generation_dispatch_rejected"
         | "generation_not_found" => DeliveryState::NotDelivered,
+        local::TIMEOUT
+        | local::CANCELLED
+        | local::UNREACHABLE
+        | local::HTTP_ERROR
+        | local::RESPONSE_TOO_LARGE
+        | local::MALFORMED_RESPONSE
+        | local::ID_MISMATCH
+        | local::DUPLICATE_REQUEST => DeliveryState::DeliveryUnknown,
         _ => DeliveryState::Delivered,
     }
 }
@@ -814,6 +846,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pane_input_is_not_retryable_after_link_timeout_or_lost_http_response() {
+        for (delay, budget) in [(100, 10), (0, 1_000)] {
+            let runtime = Arc::new(MockRuntime::new(
+                "gen-a",
+                delay,
+                RuntimeToolResult::Failure {
+                    code: "local_mcp_timeout".into(),
+                    retryable: true,
+                    message: "lost response".into(),
+                    details: None,
+                },
+            ));
+            let mut runner = runner(runtime, budget);
+            let mut message = request_message("input", budget);
+            let RelayMessage::ToolRequest(ref mut request) = message else {
+                unreachable!()
+            };
+            request.operation = "herdr_call".into();
+            request.arguments = Some(Map::from_iter([("method".into(), json!("pane.send_keys"))]));
+            runner.handle_inbound(message, 1_100).await.unwrap();
+            let output = runner.next_runtime_output(1_120).await.unwrap();
+            assert!(
+                matches!(output.as_slice(), [RelayMessage::ToolError(error)]
+                if !error.retryable && error.delivery_state == Some(DeliveryState::DeliveryUnknown)
+                && error.request_id == "input"),
+                "{output:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn timeout_wins_and_late_completion_is_dropped_without_fence_leak() {
         let runtime = Arc::new(MockRuntime::new(
             "gen-a",
@@ -832,7 +895,7 @@ mod tests {
         assert!(matches!(
             outbound.as_slice(),
             [RelayMessage::ToolError(error)]
-                if error.code == "request_timeout"
+                if error.code == "request_timeout" && error.retryable
                     && error.delivery_state == Some(DeliveryState::DeliveryUnknown)
         ));
         let late = runner.next_runtime_output(1_200).await.unwrap();
@@ -1016,7 +1079,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             duplicate.as_slice(),
-            [RelayMessage::ToolError(error)] if error.code == "duplicate_request"
+            [RelayMessage::ToolError(error)] if error.code == "duplicate_request" && !error.retryable
         ));
 
         let heartbeat = runner.heartbeat_message(1_200);
@@ -1061,12 +1124,14 @@ mod tests {
         assert!(matches!(
             rejected.as_slice(),
             [RelayMessage::ToolError(error)] if error.code == "link_stopping"
+                && error.delivery_state == Some(DeliveryState::NotDelivered)
         ));
         let stopping = runner.reject_pending(1_230).unwrap();
         assert_eq!(runner.active_requests(), 0);
         assert!(matches!(
             stopping.as_slice(),
             [RelayMessage::ToolError(error)] if error.code == "link_stopping"
+                && error.delivery_state == Some(DeliveryState::DeliveryUnknown)
         ));
     }
 

@@ -350,13 +350,35 @@ pub fn call(client: &HerdrClient, method: &str, params: Value) -> Value {
             }
             envelope
         }
-        Err(error) => json!({
-            "ok": false,
-            "code": error.code,
-            "message": error.message,
-            "method": method,
-        }),
+        Err(error) => call_error(method, error),
     }
+}
+
+fn call_error(method: &str, error: HerdrError) -> Value {
+    let mut response = json!({
+        "ok": false,
+        "code": error.code,
+        "message": error.message,
+        "method": method,
+    });
+    if matches!(method, "pane.send_keys" | "pane.send_text" | "pane.run") {
+        if error.send_phase == crate::herdr::HerdrSendPhase::BeforeWrite {
+            response["delivery_state"] = json!("not_delivered");
+        } else if matches!(
+            error.code.as_str(),
+            "timeout"
+                | "socket_error"
+                | "unexpected_eof"
+                | "parse_error"
+                | "response_too_large"
+                | "socket_missing"
+                | "connection_refused"
+        ) {
+            response["delivery_state"] = json!("delivery_unknown");
+            response["retryable"] = json!(false);
+        }
+    }
+    response
 }
 
 /// Validate an explicit `model` alias on `agent.start` and translate it into
@@ -800,6 +822,19 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     static NEXT_REPO: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn pane_input_timeout_retains_delivery_phase_for_request_ledger() {
+        for method in ["pane.send_keys", "pane.send_text", "pane.run"] {
+            let before = call_error(method, HerdrError::before_write("timeout", "connect"));
+            assert_eq!(before["delivery_state"], "not_delivered");
+            let after = call_error(method, HerdrError::after_write("timeout", "response"));
+            assert_eq!(after["delivery_state"], "delivery_unknown");
+            assert_eq!(after["retryable"], false);
+            let refused = call_error(method, HerdrError::after_write("invalid_params", "bad key"));
+            assert!(refused.get("delivery_state").is_none());
+        }
+    }
 
     #[test]
     fn agent_read_utility_pane_preflight_names_pane_read_surface() {

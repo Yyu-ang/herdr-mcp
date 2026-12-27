@@ -698,6 +698,33 @@ fn windows_rpc_reads_full_reply_across_pipe_chunks() {
     assert_eq!(result.as_str().unwrap().len(), 65_536);
 }
 
+#[cfg(all(test, windows))]
+#[test]
+fn windows_unread_input_is_bounded_and_never_reported_safe_to_retry() {
+    use interprocess::local_socket::{GenericNamespaced, ListenerOptions, prelude::*};
+    use std::sync::mpsc;
+    let name = format!("herdr-rpc-full-{}", std::process::id());
+    let listener = ListenerOptions::new()
+        .name(name.as_str().to_ns_name::<GenericNamespaced>().unwrap())
+        .create_sync()
+        .unwrap();
+    let (release, wait) = mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let _stream = listener.accept().unwrap();
+        wait.recv_timeout(Duration::from_secs(4)).unwrap();
+    });
+    let params = json!({"text": "x".repeat(512 * 1024)});
+    let started = Instant::now();
+    let error = HerdrClient::new(name)
+        .call_with_timeout("pane.send_text", params, Duration::from_millis(500))
+        .unwrap_err();
+    release.send(()).unwrap();
+    server.join().unwrap();
+    assert_eq!(error.code, "timeout");
+    assert_eq!(error.send_phase, HerdrSendPhase::AfterWriteStarted);
+    assert!(started.elapsed() < Duration::from_secs(3));
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
