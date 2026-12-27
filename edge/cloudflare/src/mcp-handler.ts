@@ -2129,18 +2129,25 @@ export async function handleMcp(
     let forwarded: ForwardEnvelope | undefined;
     for (let attempt = 0; attempt <= GENERATION_SUPERSEDE_RETRY_BACKOFF_MS.length; attempt += 1) {
       let response: Response;
+      let forwardStarted = false;
       try {
-        response = await deps.forward(deps.getStub(route.workstation_id), JSON.stringify(activeInternal));
-      } catch (error) {
+        const stub = deps.getStub(route.workstation_id);
+        const body = JSON.stringify(activeInternal);
+        // Once forward starts, even a rejected fetch can follow a successful write.
+        forwardStarted = true;
+        response = await deps.forward(stub, body);
+      } catch {
         return rpcResult(
           id,
           callToolResult(
             {
               ok: false,
               code: "edge_forward_failed",
-              retryable: true,
-              delivery_state: "not_delivered",
-              message: String(error),
+              retryable: !forwardStarted || opClass === "read",
+              delivery_state: forwardStarted ? "delivery_unknown" : "not_delivered",
+              message: forwardStarted
+                ? "The workstation response was lost. Verify the outcome before repeating any write."
+                : "Unable to prepare the workstation request.",
               request_id: activeRequestId,
               workstation_id: route.workstation_id,
             },

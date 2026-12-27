@@ -1647,6 +1647,41 @@ test("read-only tools/call retries a non-JSON transient Edge 524 with a fresh re
   assert.notEqual(d.calls[0].requestId, d.calls[1].requestId, "safe read retry must use a fresh request id");
 });
 
+test("user can distinguish lost replies from pre-dispatch refusal | Given a failed forward | When a read or write loses its reply | Then only reads are retryable and no internal error leaks", async () => {
+  const sentinel = "private-forward-failure";
+  for (const [name, args, read] of [
+    ["herdr_inspect", {}, true],
+    ["herdr_prompt", { target: "w1:p1", text: "test" }, false],
+    ["herdr_call", { method: "pane.send_keys", params: { pane_id: "w1:p1", keys: ["Enter"] } }, false],
+  ]) {
+    const d = deps({ forward: async () => { throw new Error(sentinel); } });
+    const r = await handleMcp(req(91, "tools/call", { name, arguments: args }), "w1", d.value);
+    assert.equal(d.calls.length, 1, name);
+    assert.equal(r.body.result.isError, true);
+    const error = r.body.result.structuredContent;
+    assert.equal(error.code, "edge_forward_failed");
+    assert.equal(error.delivery_state, "delivery_unknown");
+    assert.equal(error.retryable, read);
+    assert.ok(error.request_id);
+    assert.equal(error.request_id, d.calls[0].requestId);
+    assert.equal(JSON.stringify([r.body, d.logs]).includes(sentinel), false);
+  }
+});
+
+test("user can retry unsent input | Given stub lookup fails | When a prompt is prepared | Then the error confirms no delivery and hides private details", async () => {
+  const d = deps();
+  d.value.getStub = () => { throw new Error("private-stub-failure"); };
+  const r = await handleMcp(req(92, "tools/call", {
+    name: "herdr_prompt", arguments: { target: "w1:p1", text: "test" },
+  }), "w1", d.value);
+  assert.equal(d.calls.length, 0);
+  const error = r.body.result.structuredContent;
+  assert.equal(error.delivery_state, "not_delivered");
+  assert.equal(error.retryable, true);
+  assert.ok(error.request_id);
+  assert.equal(JSON.stringify([r.body, d.logs]).includes("private-stub-failure"), false);
+});
+
 test("mutating tools/call never replays a non-JSON transient Edge 502", async () => {
   const d = deps({
     forward: async () => new Response("bad gateway", {
