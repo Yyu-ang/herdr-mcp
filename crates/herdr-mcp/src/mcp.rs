@@ -3539,6 +3539,7 @@ fn admitted_tool_output(
                             snapshot.as_ref(),
                             method,
                             params,
+                            context.request_cancellation,
                         ),
                         pane_width::SplitPlan::Refuse(result) => result,
                     }
@@ -3614,6 +3615,7 @@ fn admitted_tool_output(
                     &local_snapshot,
                     method,
                     params,
+                    context.request_cancellation,
                 )
             } else if is_none_backend {
                 crate::runtime_adapter::terminal_runtime_not_configured_error(method)
@@ -3628,6 +3630,7 @@ fn admitted_tool_output(
                     snapshot.as_ref(),
                     method,
                     params,
+                    context.request_cancellation,
                 )
             }
         }

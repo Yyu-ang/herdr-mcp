@@ -290,6 +290,19 @@ pub fn methods(query: &str) -> Value {
 }
 
 pub fn call(client: &HerdrClient, method: &str, params: Value) -> Value {
+    call_with_cancellation(client, method, params, None)
+}
+
+fn is_pane_input(method: &str) -> bool {
+    matches!(method, "pane.send_keys" | "pane.send_text" | "pane.run")
+}
+
+fn call_with_cancellation(
+    client: &HerdrClient,
+    method: &str,
+    params: Value,
+    cancellation: Option<&std::sync::atomic::AtomicBool>,
+) -> Value {
     if !params.is_object() {
         return json!({
             "ok": false,
@@ -333,6 +346,20 @@ pub fn call(client: &HerdrClient, method: &str, params: Value) -> Value {
         });
     }
 
+    // A claimed request may have waited for a lock or schema discovery.
+    // Only refuse before dispatch. After this check the transport owns delivery state.
+    if is_pane_input(method)
+        && cancellation.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+    {
+        return json!({
+            "ok": false,
+            "method": method,
+            "code": "request_cancelled",
+            "message": "Request cancelled before forwarding pane input.",
+            "delivery_state": "not_delivered",
+            "retryable": false,
+        });
+    }
     match client.call(method, params) {
         Ok(result) => {
             let warnings = validation
@@ -361,7 +388,7 @@ fn call_error(method: &str, error: HerdrError) -> Value {
         "message": error.message,
         "method": method,
     });
-    if matches!(method, "pane.send_keys" | "pane.send_text" | "pane.run") {
+    if is_pane_input(method) {
         if error.send_phase == crate::herdr::HerdrSendPhase::BeforeWrite {
             response["delivery_state"] = json!("not_delivered");
         } else if matches!(
@@ -492,6 +519,7 @@ pub fn call_with_local(
     snapshot: &Value,
     method: &str,
     params: Value,
+    cancellation: Option<&std::sync::atomic::AtomicBool>,
 ) -> Value {
     if let Some(error) = target_kind_preflight(snapshot, method, &params) {
         return error;
@@ -506,7 +534,7 @@ pub fn call_with_local(
             })
         });
     }
-    let result = call(client, method, params.clone());
+    let result = call_with_cancellation(client, method, params.clone(), cancellation);
     if method == "worktree.remove"
         && result.get("ok").and_then(Value::as_bool) == Some(false)
         && result.get("code").and_then(Value::as_str) == Some("not_linked_worktree")
@@ -824,6 +852,30 @@ mod tests {
     static NEXT_REPO: AtomicU64 = AtomicU64::new(0);
 
     #[test]
+    fn cancelled_pane_input_never_reaches_the_transport() {
+        let client = HerdrClient::new("/path/that/does/not/exist");
+        let cancelled = std::sync::atomic::AtomicBool::new(true);
+        for method in ["pane.send_keys", "pane.send_text", "pane.run"] {
+            let doc = json!({"schemas":{"request":{"oneOf":[{"properties":{
+                "method":{"const":method}, "params":{"type":"object"}
+            }}]}}});
+            let result = schema::with_test_schema_document(doc, || {
+                call_with_local(
+                    &client,
+                    &SkillService::new(),
+                    &json!({}),
+                    method,
+                    json!({}),
+                    Some(&cancelled),
+                )
+            });
+            assert_eq!(result["code"], "request_cancelled", "{result}");
+            assert_eq!(result["delivery_state"], "not_delivered");
+            assert_eq!(result["retryable"], false);
+        }
+    }
+
+    #[test]
     fn pane_input_timeout_retains_delivery_phase_for_request_ledger() {
         for method in ["pane.send_keys", "pane.send_text", "pane.run"] {
             let before = call_error(method, HerdrError::before_write("timeout", "connect"));
@@ -944,6 +996,7 @@ mod tests {
             &json!({}),
             "herdr_mcp.skill.unknown",
             json!({}),
+            None,
         );
         assert_eq!(result["ok"], false);
         assert_eq!(result["code"], "unknown_local_method");
