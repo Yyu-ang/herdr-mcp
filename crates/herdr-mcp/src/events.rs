@@ -218,9 +218,15 @@ fn next_event_until(
 fn windows_named_pipe_available(
     stream: &mut interprocess::local_socket::Stream,
 ) -> Result<Option<u32>, HerdrError> {
-    use std::os::windows::io::{AsHandle, AsRawHandle};
-
     let interprocess::local_socket::Stream::NamedPipe(pipe) = stream;
+    pipe_available(pipe).map_err(stream_error)
+}
+
+#[cfg(windows)]
+pub(crate) fn pipe_available(
+    pipe: &impl std::os::windows::io::AsHandle,
+) -> std::io::Result<Option<u32>> {
+    use std::os::windows::io::AsRawHandle;
     let mut available = 0;
     let ok = unsafe {
         windows_sys::Win32::System::Pipes::PeekNamedPipe(
@@ -240,7 +246,7 @@ fn windows_named_pipe_available(
     if is_windows_pipe_closed(&error) {
         return Ok(None);
     }
-    Err(stream_error(error))
+    Err(error)
 }
 
 #[cfg(windows)]

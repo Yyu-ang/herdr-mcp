@@ -258,7 +258,7 @@ fn validate_with_registry(
 // Unknown parameters can redirect a side effect when an optional target is
 // misspelled. Methods represented by the live schema therefore fail closed by
 // default; only explicit observation methods keep warning-only compatibility.
-fn method_is_read_only(method: &str) -> bool {
+pub(crate) fn method_is_read_only(method: &str) -> bool {
     matches!(
         method,
         "ping"

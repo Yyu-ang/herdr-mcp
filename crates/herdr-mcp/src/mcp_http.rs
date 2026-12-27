@@ -1937,6 +1937,7 @@ impl BusinessBlockingGate {
     {
         #[cfg(test)]
         let lock_token = crate::test_env::lock_token_if_owned();
+        let deadline = tokio::time::Instant::now() + HTTP_CHECK_BUDGET;
         let permit = match self.active.try_acquire() {
             Ok(permit) => permit,
             Err(_) => {
@@ -1944,19 +1945,40 @@ impl BusinessBlockingGate {
                     .waiters
                     .try_acquire()
                     .map_err(|_| BusinessBlockingOverloaded)?;
-                self.active
-                    .acquire()
+                tokio::time::timeout_at(deadline, self.active.acquire())
                     .await
+                    .map_err(|_| BusinessBlockingOverloaded)?
                     .map_err(|_| BusinessBlockingOverloaded)?
             }
         };
-        Ok(tokio::task::spawn_blocking(move || {
+        // The Tokio blocking pool can still queue us after admission. Exactly one
+        // side claims dispatch: never report not_delivered if the worker won.
+        let claimed = Arc::new(AtomicBool::new(false));
+        let _cancel_on_drop = RequestCancellationOnDrop(claimed.clone());
+        let worker_claim = claimed.clone();
+        let mut job = tokio::task::spawn_blocking(move || {
             let _permit = permit;
+            if tokio::time::Instant::now() >= deadline || worker_claim.swap(true, Ordering::AcqRel)
+            {
+                return None;
+            }
             #[cfg(test)]
             let _adopted_test_lock = crate::test_env::adopt_lock_token(lock_token);
-            work()
-        })
-        .await)
+            Some(work())
+        });
+        let completed = match tokio::time::timeout_at(deadline, &mut job).await {
+            Ok(completed) => completed,
+            Err(_) if !claimed.swap(true, Ordering::AcqRel) => {
+                job.abort();
+                return Err(BusinessBlockingOverloaded);
+            }
+            Err(_) => job.await,
+        };
+        match completed {
+            Ok(None) => Err(BusinessBlockingOverloaded),
+            Ok(Some(output)) => Ok(Ok(output)),
+            Err(error) => Ok(Err(error)),
+        }
     }
 
     #[cfg(test)]
@@ -5454,7 +5476,11 @@ async fn post_mcp(
             caller_transport_is_relay,
         };
         let response = handle_mcp_and_record_progress(&blocking_state, &blocking_request, &context);
-        (response, dispatch_started_ms)
+        (
+            response,
+            dispatch_started_ms,
+            crate::observability::connect_ms(),
+        )
     })
     .await
     {
@@ -5465,7 +5491,7 @@ async fn post_mcp(
             );
         }
     };
-    let (response, dispatch_started_ms) = match handled {
+    let (response, dispatch_started_ms, connect_ms) = match handled {
         Ok(handled) => handled,
         Err(_) => {
             return json_response(
@@ -5489,7 +5515,6 @@ async fn post_mcp(
     // is recorded.
     let finished_ms = epoch_ms();
     let queue_ms = dispatch_started_ms.saturating_sub(started_at_ms);
-    let connect_ms = crate::observability::connect_ms();
     let execute_ms = finished_ms
         .saturating_sub(dispatch_started_ms)
         .saturating_sub(connect_ms);
@@ -7319,7 +7344,11 @@ mod tests {
                     "params": {"name": "herdr_methods", "arguments": {}}
                 })
             };
+            // Simulate unrelated admission time on the async caller's thread.
+            crate::observability::add_connect_ms(u64::MAX);
             let local = post_mcp_payload(&app, call(922), Vec::new()).await;
+            crate::observability::reset_connect_ms();
+            assert_ne!(local["result"]["timing_ms"]["connect"], json!(u64::MAX));
             let result = &local["result"];
             assert_eq!(result["transport"], json!("local"), "{local}");
             assert!(result["timing_ms"]["queue"].is_u64(), "{local}");
@@ -13114,6 +13143,63 @@ mod tests {
         assert_eq!(overloaded_mcp.status(), StatusCode::SERVICE_UNAVAILABLE);
 
         std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_business_waiter_cannot_execute_after_a_permit_returns() {
+        static GATE: BusinessBlockingGate = BusinessBlockingGate::new(1, 1);
+        let held = GATE.active.acquire().await.unwrap();
+        let waiter = tokio::spawn(GATE.run_on(|| 7_u8));
+        while GATE.available_waiters() != 0 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::advance(HTTP_CHECK_BUDGET + Duration::from_millis(1)).await;
+        assert!(waiter.await.unwrap().is_err());
+        drop(held);
+        assert_eq!(GATE.available_waiters(), 1);
+    }
+
+    #[test]
+    fn business_timeout_cancels_only_unstarted_pool_jobs() {
+        static GATE: BusinessBlockingGate = BusinessBlockingGate::new(2, 1);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let (release, wait) = std::sync::mpsc::channel();
+            let running = tokio::spawn(GATE.run_on(move || {
+                started.send(()).unwrap();
+                wait.recv().unwrap();
+                42
+            }));
+            let mut ready = ready;
+            loop {
+                match ready.try_recv() {
+                    Ok(()) => break,
+                    Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+                        tokio::task::yield_now().await
+                    }
+                    Err(error) => panic!("worker failed to start: {error}"),
+                }
+            }
+            let count = Arc::new(AtomicU64::new(0));
+            let seen = count.clone();
+            let queued = tokio::spawn(GATE.run_on(move || seen.fetch_add(1, Ordering::Relaxed)));
+            while GATE.active.available_permits() != 0 {
+                tokio::task::yield_now().await;
+            }
+            tokio::time::advance(HTTP_CHECK_BUDGET + Duration::from_millis(1)).await;
+            let refused = queued.await.unwrap().is_err();
+            release.send(()).unwrap();
+            assert!(refused);
+            assert_eq!(running.await.unwrap().ok().unwrap().unwrap(), 42);
+            let _all = GATE.active.acquire_many(2).await.unwrap();
+            assert_eq!(count.load(Ordering::Relaxed), 0);
+        });
     }
 
     #[test]

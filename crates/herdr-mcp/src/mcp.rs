@@ -3539,6 +3539,7 @@ fn admitted_tool_output(
                             snapshot.as_ref(),
                             method,
                             params,
+                            context.request_cancellation,
                         ),
                         pane_width::SplitPlan::Refuse(result) => result,
                     }
@@ -3614,6 +3615,7 @@ fn admitted_tool_output(
                     &local_snapshot,
                     method,
                     params,
+                    context.request_cancellation,
                 )
             } else if is_none_backend {
                 crate::runtime_adapter::terminal_runtime_not_configured_error(method)
@@ -3628,6 +3630,7 @@ fn admitted_tool_output(
                     snapshot.as_ref(),
                     method,
                     params,
+                    context.request_cancellation,
                 )
             }
         }
@@ -4009,11 +4012,11 @@ impl Drop for ToolCallCapture<'_, '_> {
             ) else {
                 return;
             };
-            // This drop runs after the tool output is computed, so this
-            // thread does not hold the store lock; a normal lock avoids
-            // try_lock silently dropping events. Poisoned locks (a caller
-            // panicked while holding the store) stay ignored as before.
-            if let Ok(store) = self.context.state_store.lock() {
+            // HTTP and tailnet runtimes own a cancellation handle and outlive
+            // the request. Short-lived CLI dispatches still flush before exit.
+            if self.context.request_cancellation.is_some() {
+                crate::work_capture::enqueue_event(self.context.state_store, event);
+            } else if let Ok(store) = self.context.state_store.lock() {
                 let _ = store.append_work_event(&event);
             }
         }));
@@ -5249,6 +5252,16 @@ fn check_mutating_tool_root_lease(
     )
 }
 
+pub(crate) fn is_read_only_git_request(arguments: &serde_json::Map<String, Value>) -> bool {
+    let action = arguments
+        .get("action")
+        .or_else(|| arguments.get("subcommand"))
+        .or_else(|| arguments.get("command"))
+        .and_then(Value::as_str)
+        .map(str::trim);
+    matches!(action, Some("status" | "diff" | "log" | "identity"))
+}
+
 fn check_mutating_tool_root_lease_with_snapshot(
     context: &RuntimeContext<'_>,
     tool_or_method: &str,
@@ -5256,16 +5269,9 @@ fn check_mutating_tool_root_lease_with_snapshot(
     outer_arguments: Option<&Value>,
     snapshot_override: Option<&Value>,
 ) -> Option<Value> {
-    if tool_or_method == "herdr_git" {
-        let action = arguments
-            .get("action")
-            .or_else(|| arguments.get("subcommand"))
-            .or_else(|| arguments.get("command"))
-            .and_then(Value::as_str)
-            .map(str::trim);
-        if matches!(action, Some("status" | "diff" | "log" | "identity")) {
-            return None;
-        }
+    if tool_or_method == "herdr_git" && arguments.as_object().is_some_and(is_read_only_git_request)
+    {
+        return None;
     }
 
     let now_ms = mutation_lease_now_ms();

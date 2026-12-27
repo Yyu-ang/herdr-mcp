@@ -25156,6 +25156,8 @@ mod tests {
     fn s2_none_no_external_windows_falls_back_to_pty() {
         let _env_guard = crate::test_env::lock();
         let (root, _dir_guard) = s2_temp_test_dir("s2-win-pty");
+        // This fixture requires no external TUI, even on an active developer workstation.
+        let _socket = RestoreEnvVar::set("HERDR_SOCKET_PATH", root.join("no-tui.sock"));
         let state_dir = root.join("state");
         let work_dir = root.join("work");
         std::fs::create_dir_all(&state_dir).unwrap();

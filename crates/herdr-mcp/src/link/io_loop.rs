@@ -2036,7 +2036,8 @@ mod tests {
             RelayMessage::ToolError(error)
                 if error.request_id == "leftover"
                     && error.code == "link_stopping"
-                    && error.delivery_state == Some(DeliveryState::NotDelivered)
+                    && error.retryable // The fixture dispatched a read-only inspect.
+                    && error.delivery_state == Some(DeliveryState::DeliveryUnknown)
         ));
         send_closed(&control, WS_CLOSE_NORMAL, "done");
         assert_eq!(task.await.unwrap().unwrap(), LinkExitKind::Stopped);

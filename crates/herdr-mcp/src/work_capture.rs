@@ -1,11 +1,36 @@
 use crate::projects;
+use crate::state_store::StateStore;
 use crate::state_store::work_journal::{NewWorkEvent, WORK_SUMMARY_MAX_CHARS, clip_chars};
 use regex::Regex;
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+type JournalEntry = (Arc<Mutex<StateStore>>, NewWorkEvent);
+
+/// Only the passive, already-redacted journal may lag the HTTP response.
+/// Keep the exact admitted store rather than reopening a possibly changed path.
+pub(crate) fn enqueue_event(store: &Arc<Mutex<StateStore>>, event: NewWorkEvent) {
+    static QUEUE: OnceLock<mpsc::SyncSender<JournalEntry>> = OnceLock::new();
+    let queue = QUEUE.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<JournalEntry>(128);
+        let _ = std::thread::Builder::new()
+            .name("herdr-mcp-work-journal".to_owned())
+            .spawn(move || {
+                for (store, event) in rx {
+                    if let Ok(store) = store.lock() {
+                        let _ = store.append_work_event(&event);
+                    }
+                }
+            });
+        tx
+    });
+    if queue.try_send((Arc::clone(store), event)).is_err() {
+        eprintln!("passive work journal unavailable or full; skipped one event");
+    }
+}
 
 const REDACTED: &str = "[REDACTED]";
 
@@ -692,6 +717,49 @@ mod tests {
     const TEST_LABELROOT: &str = "/tmp/herdr-labelroot";
     #[cfg(windows)]
     const TEST_LABELROOT: &str = r"C:\tmp\herdr-labelroot";
+
+    #[test]
+    fn held_journal_lock_does_not_delay_reply_or_redirect_events() {
+        use std::time::{Duration, Instant};
+
+        let first = Arc::new(Mutex::new(StateStore::open(":memory:").unwrap()));
+        let second = Arc::new(Mutex::new(StateStore::open(":memory:").unwrap()));
+        let held = first.lock().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let stores = [first.clone(), second.clone()];
+        let caller = std::thread::spawn(move || {
+            for (index, store) in stores.iter().enumerate() {
+                enqueue_event(
+                    store,
+                    NewWorkEvent {
+                        project_ref: "project".into(),
+                        worktree: "tree".into(),
+                        summary: format!("event-{index}"),
+                        ..Default::default()
+                    },
+                );
+            }
+            tx.send(()).unwrap();
+        });
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("response waited for journal");
+        drop(held);
+        caller.join().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        for (index, store) in [first, second].iter().enumerate() {
+            while Arc::strong_count(store) > 1 {
+                assert!(Instant::now() < deadline, "journal did not drain");
+                std::thread::yield_now();
+            }
+            let rows = store
+                .lock()
+                .unwrap()
+                .latest_work_events("project", "tree", 10)
+                .unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].summary, format!("event-{index}"));
+        }
+    }
 
     /// user pays no capture cost for calls that cannot journal work | Given a
     /// tool call whose arguments carry none of the scope keys | When the cheap
