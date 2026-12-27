@@ -624,9 +624,11 @@ fn number(value: i64) -> Number {
 fn safe_to_repeat(request: &RuntimeRequest) -> bool {
     match request.operation.as_str() {
         "herdr_inspect" | "herdr_since" | "herdr_methods" | "herdr_skill" | "herdr_fs_image"
-        | "herdr_fs_list" | "herdr_fs_grep" | "herdr_fs_read" | "herdr_git" | "herdr_exec_read" => {
-            true
-        }
+        | "herdr_fs_list" | "herdr_fs_grep" | "herdr_fs_read" | "herdr_exec_read" => true,
+        "herdr_git" => request
+            .arguments
+            .as_ref()
+            .is_some_and(crate::mcp::is_read_only_git_request),
         "herdr_call" => request
             .arguments
             .as_ref()
@@ -842,6 +844,25 @@ mod tests {
                 );
             }
             other => panic!("unexpected output: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn git_retry_requires_an_explicit_read_action() {
+        let RelayMessage::ToolRequest(mut message) = request_message("git", 1_000) else {
+            unreachable!()
+        };
+        message.operation = "herdr_git".into();
+        let mut request = super::RuntimeRequest::from(&message);
+        assert!(!super::safe_to_repeat(&request));
+        for (action, allowed) in [
+            ("status", true),
+            ("diff", true),
+            ("commit", false),
+            ("unknown", false),
+        ] {
+            request.arguments = Some(Map::from_iter([("action".into(), json!(action))]));
+            assert_eq!(super::safe_to_repeat(&request), allowed);
         }
     }
 

@@ -1046,8 +1046,7 @@ fn managed_windows_current_generation(
 ) -> Option<String> {
     let canonical_exe = std::fs::canonicalize(executable).ok()?;
     let current_dir = config_dir.join("runtime").join("current");
-    let canonical_current_exe =
-        std::fs::canonicalize(current_dir.join("herdr-mcp.exe")).ok()?;
+    let canonical_current_exe = std::fs::canonicalize(current_dir.join("herdr-mcp.exe")).ok()?;
     if canonical_exe != canonical_current_exe
         || !std::fs::symlink_metadata(&canonical_exe).is_ok_and(|metadata| metadata.is_file())
     {
@@ -2633,10 +2632,7 @@ mod tests {
                 .unwrap_or(0)
         ));
         let current_dir = root.join("runtime").join("current");
-        let generation_dir = root
-            .join("runtime")
-            .join("generations")
-            .join("rust-abc123");
+        let generation_dir = root.join("runtime").join("generations").join("rust-abc123");
         std::fs::create_dir_all(&current_dir).unwrap();
         std::fs::create_dir_all(&generation_dir).unwrap();
         let current_exe = current_dir.join("herdr-mcp.exe");

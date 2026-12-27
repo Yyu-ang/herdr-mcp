@@ -5249,6 +5249,16 @@ fn check_mutating_tool_root_lease(
     )
 }
 
+pub(crate) fn is_read_only_git_request(arguments: &serde_json::Map<String, Value>) -> bool {
+    let action = arguments
+        .get("action")
+        .or_else(|| arguments.get("subcommand"))
+        .or_else(|| arguments.get("command"))
+        .and_then(Value::as_str)
+        .map(str::trim);
+    matches!(action, Some("status" | "diff" | "log" | "identity"))
+}
+
 fn check_mutating_tool_root_lease_with_snapshot(
     context: &RuntimeContext<'_>,
     tool_or_method: &str,
@@ -5256,16 +5266,9 @@ fn check_mutating_tool_root_lease_with_snapshot(
     outer_arguments: Option<&Value>,
     snapshot_override: Option<&Value>,
 ) -> Option<Value> {
-    if tool_or_method == "herdr_git" {
-        let action = arguments
-            .get("action")
-            .or_else(|| arguments.get("subcommand"))
-            .or_else(|| arguments.get("command"))
-            .and_then(Value::as_str)
-            .map(str::trim);
-        if matches!(action, Some("status" | "diff" | "log" | "identity")) {
-            return None;
-        }
+    if tool_or_method == "herdr_git" && arguments.as_object().is_some_and(is_read_only_git_request)
+    {
+        return None;
     }
 
     let now_ms = mutation_lease_now_ms();

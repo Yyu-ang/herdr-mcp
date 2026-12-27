@@ -495,7 +495,11 @@ fn write_all_with_deadline(
         stream
             .arm_write_timeout(remaining)
             .map_err(|error| io_error(error, socket_path, phase))?;
-        match stream.write(&encoded[written..]) {
+        let bytes = &encoded[written..];
+        // PIPE_NOWAIT can return zero indefinitely for a write larger than the pipe quota.
+        #[cfg(windows)]
+        let bytes = &bytes[..bytes.len().min(4096)];
+        match stream.write(bytes) {
             #[cfg(windows)]
             Ok(0) => {
                 // A byte-mode nonblocking pipe may accept no bytes when full.
@@ -684,6 +688,7 @@ fn windows_rpc_reads_full_reply_across_pipe_chunks() {
         let mut line = String::new();
         stream.read_line(&mut line).unwrap();
         let request: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(request["params"]["text"].as_str().unwrap().len(), 65_536);
         writeln!(
             stream.get_mut(),
             "{}",
@@ -692,7 +697,11 @@ fn windows_rpc_reads_full_reply_across_pipe_chunks() {
         .unwrap();
     });
     let result = HerdrClient::new(name)
-        .call_with_timeout("ping", json!({}), Duration::from_secs(2))
+        .call_with_timeout(
+            "pane.send_text",
+            json!({"text": "y".repeat(65_536)}),
+            Duration::from_secs(2),
+        )
         .unwrap();
     server.join().unwrap();
     assert_eq!(result.as_str().unwrap().len(), 65_536);
