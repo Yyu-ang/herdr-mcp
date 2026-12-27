@@ -211,10 +211,17 @@ impl DeadlineIo for WindowsRpcPipe {
     fn arm_read_timeout(&self, timeout: Duration) -> std::io::Result<()> {
         // interprocess maps ERROR_NO_DATA to EOF on an idle nonblocking pipe.
         let deadline = Instant::now() + timeout;
+        // Let a peer finish a fragmented reply before paying a timer tick per chunk.
+        let mut yields = 4;
         while crate::events::pipe_available(self)? == Some(0) {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return Err(std::io::ErrorKind::TimedOut.into());
+            }
+            if yields > 0 {
+                yields -= 1;
+                std::thread::yield_now();
+                continue;
             }
             std::thread::sleep(remaining.min(Duration::from_millis(1)));
         }
