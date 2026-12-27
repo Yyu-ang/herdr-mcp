@@ -478,6 +478,8 @@ fn write_all_with_deadline(
 ) -> Result<(), HerdrError> {
     let mut written = 0usize;
     let mut phase = HerdrSendPhase::BeforeWrite;
+    #[cfg(windows)]
+    let mut chunk_size = 4096;
     while written < encoded.len() {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -494,13 +496,17 @@ fn write_all_with_deadline(
         let bytes = &encoded[written..];
         // PIPE_NOWAIT can return zero indefinitely for a write larger than the pipe quota.
         #[cfg(windows)]
-        let bytes = &bytes[..bytes.len().min(4096)];
+        let bytes = &bytes[..bytes.len().min(chunk_size)];
         // A stalled or interrupted first syscall must not reset the delivery phase.
         phase = HerdrSendPhase::AfterWriteStarted;
         match stream.write(bytes) {
             #[cfg(windows)]
             Ok(0) => {
-                // A byte-mode nonblocking pipe may accept no bytes when full.
+                // A waiting reader can accept 4 KiB while the idle pipe quota may be only 512 B.
+                if bytes.len() > 512 {
+                    chunk_size = 512;
+                    continue;
+                }
                 std::thread::sleep(remaining.min(Duration::from_millis(1)));
                 continue;
             }
@@ -710,29 +716,33 @@ fn windows_rpc_reads_full_reply_across_pipe_chunks() {
 fn windows_unread_input_is_bounded_and_never_reported_safe_to_retry() {
     use interprocess::local_socket::{GenericNamespaced, ListenerOptions, prelude::*};
     use std::sync::mpsc;
-    let name = format!("herdr-rpc-full-{}", std::process::id());
-    let listener = ListenerOptions::new()
-        .name(name.as_str().to_ns_name::<GenericNamespaced>().unwrap())
-        .create_sync()
-        .unwrap();
-    let (release, wait) = mpsc::channel();
-    let server = std::thread::spawn(move || {
-        let mut stream = listener.accept().unwrap();
-        let mut first_chunk = [0; 4096];
-        stream.read_exact(&mut first_chunk).unwrap();
-        assert_eq!(first_chunk[0], b'{');
-        wait.recv_timeout(Duration::from_secs(4)).unwrap();
-    });
-    let params = json!({"text": "x".repeat(512 * 1024)});
-    let started = Instant::now();
-    let error = HerdrClient::new(name)
-        .call_with_timeout("pane.send_text", params, Duration::from_millis(500))
-        .unwrap_err();
-    release.send(()).unwrap();
-    server.join().unwrap();
-    assert_eq!(error.code, "timeout");
-    assert_eq!(error.send_phase, HerdrSendPhase::AfterWriteStarted);
-    assert!(started.elapsed() < Duration::from_secs(3));
+    for first_read in [0, 4096] {
+        let name = format!("herdr-rpc-full-{first_read}-{}", std::process::id());
+        let listener = ListenerOptions::new()
+            .name(name.as_str().to_ns_name::<GenericNamespaced>().unwrap())
+            .create_sync()
+            .unwrap();
+        let (release, wait) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let mut stream = listener.accept().unwrap();
+            if first_read > 0 {
+                let mut first_chunk = vec![0; first_read];
+                stream.read_exact(&mut first_chunk).unwrap();
+                assert_eq!(first_chunk[0], b'{');
+            }
+            wait.recv_timeout(Duration::from_secs(4)).unwrap();
+        });
+        let params = json!({"text": "x".repeat(512 * 1024)});
+        let started = Instant::now();
+        let error = HerdrClient::new(name)
+            .call_with_timeout("pane.send_text", params, Duration::from_millis(500))
+            .unwrap_err();
+        release.send(()).unwrap();
+        server.join().unwrap();
+        assert_eq!(error.code, "timeout");
+        assert_eq!(error.send_phase, HerdrSendPhase::AfterWriteStarted);
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
 }
 
 #[cfg(all(test, unix))]
