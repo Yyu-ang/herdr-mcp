@@ -477,15 +477,11 @@ fn write_all_with_deadline(
     deadline: Instant,
 ) -> Result<(), HerdrError> {
     let mut written = 0usize;
+    let mut phase = HerdrSendPhase::BeforeWrite;
     while written < encoded.len() {
-        let phase = if written == 0 {
-            HerdrSendPhase::BeforeWrite
-        } else {
-            HerdrSendPhase::AfterWriteStarted
-        };
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            let detail = if written == 0 {
+            let detail = if phase == HerdrSendPhase::BeforeWrite {
                 "send deadline exceeded before write"
             } else {
                 "send deadline exceeded during write"
@@ -499,6 +495,8 @@ fn write_all_with_deadline(
         // PIPE_NOWAIT can return zero indefinitely for a write larger than the pipe quota.
         #[cfg(windows)]
         let bytes = &bytes[..bytes.len().min(4096)];
+        // A stalled or interrupted first syscall must not reset the delivery phase.
+        phase = HerdrSendPhase::AfterWriteStarted;
         match stream.write(bytes) {
             #[cfg(windows)]
             Ok(0) => {
@@ -719,7 +717,10 @@ fn windows_unread_input_is_bounded_and_never_reported_safe_to_retry() {
         .unwrap();
     let (release, wait) = mpsc::channel();
     let server = std::thread::spawn(move || {
-        let _stream = listener.accept().unwrap();
+        let mut stream = listener.accept().unwrap();
+        let mut first_chunk = [0; 4096];
+        stream.read_exact(&mut first_chunk).unwrap();
+        assert_eq!(first_chunk[0], b'{');
         wait.recv_timeout(Duration::from_secs(4)).unwrap();
     });
     let params = json!({"text": "x".repeat(512 * 1024)});
