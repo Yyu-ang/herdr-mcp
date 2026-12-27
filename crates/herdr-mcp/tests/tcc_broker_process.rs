@@ -79,22 +79,7 @@ fn request(op: &str, snapshot: &Value, args: Value) -> Value {
 }
 
 fn binary_under_test() -> PathBuf {
-    let mut root = std::env::current_dir().expect("test working directory");
-    loop {
-        let manifest = root.join("Cargo.toml");
-        if manifest.is_file()
-            && fs::read_to_string(&manifest).is_ok_and(|text| text.contains("[workspace]"))
-        {
-            break;
-        }
-        assert!(root.pop(), "cannot locate workspace root from test cwd");
-    }
-    let profile = if cfg!(debug_assertions) {
-        "debug"
-    } else {
-        "release"
-    };
-    let binary = root.join("target").join(profile).join("herdr-mcp");
+    let binary = PathBuf::from(env!("CARGO_BIN_EXE_herdr-mcp"));
     assert!(
         binary.is_file(),
         "missing binary under test: {}",
