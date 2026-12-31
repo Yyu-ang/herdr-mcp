@@ -10,6 +10,8 @@ use crate::extension_ipc::bind_pipe;
 use crate::extension_ipc::{
     BoundedExtensionIpcListener, EXTENSION_IPC_FRAME_TIMEOUT, ExtensionIpcGuard,
 };
+#[cfg(unix)]
+use crate::extension_ipc::ExtensionIpcSocket;
 use crate::herdr::HerdrClient;
 use crate::mcp::{
     self, BrowserCallerAuthorization, BrowserCallerGrant, BrowserCallerSessionIdentity,
