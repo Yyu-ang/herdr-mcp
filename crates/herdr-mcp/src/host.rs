@@ -390,7 +390,18 @@ impl HostRuntimeStatus {
         let tcc_active = tcc_broker::in_process_readonly_enabled();
         let mode = host_health_mode(managed_service_layout());
         let tcc_snapshot = self.tcc.as_ref().map(|controller| controller.snapshot());
+        // TCC is macOS-only: on other platforms the snapshot is
+        // `not_applicable`, which must report as ready with the full fs/git
+        // op set — not as an unverified read-only capability refusing writes.
+        let tcc_not_applicable = tcc_snapshot.as_ref().is_some_and(|snapshot| {
+            snapshot.authorization_state == TccAuthorizationState::NotApplicable
+        });
         let (tcc_state, protected_exec_refused, tcc_reason) = match tcc_snapshot.as_ref() {
+            Some(snapshot)
+                if snapshot.authorization_state == TccAuthorizationState::NotApplicable =>
+            {
+                (SubsystemHealthState::Ready, false, snapshot.reason.clone())
+            }
             Some(snapshot)
                 if snapshot.authorization_state == TccAuthorizationState::Granted
                     && snapshot.ready =>
@@ -466,13 +477,19 @@ impl HostRuntimeStatus {
                 },
                 "tcc": {
                     "state": tcc_state,
-                    "mode": if protected_exec_refused {
+                    "mode": if tcc_not_applicable {
+                        "not_applicable"
+                    } else if protected_exec_refused {
                         "in_process_readonly"
                     } else {
                         "managed_host"
                     },
                     "running": tcc_active,
-                    "allowed_ops": tcc_broker::IN_PROCESS_READONLY_OPS,
+                    "allowed_ops": if tcc_not_applicable {
+                        json!(tcc_broker::ALLOWED_OPS)
+                    } else {
+                        json!(tcc_broker::IN_PROCESS_READONLY_OPS)
+                    },
                     "protected_exec_refused": protected_exec_refused,
                     "requests_total": tcc_requests_total,
                     "requests_denied": tcc_requests_denied,
