@@ -3934,19 +3934,13 @@ mod tests {
             &snap,
             &json!({"path": child, "old_string": "child", "new_string": "changed", "confirm_dirty": true}),
         );
-        assert_eq!(
-            edit_child["reason"],
-            "operational_root_mutation_unsupported"
-        );
+        assert_eq!(edit_child["ok"], true, "edit_child: {edit_child}");
 
         let write_child = crate::fs_mutation::write(
             &snap,
             &json!({"path": child, "content": "changed\n", "overwrite": true, "confirm_dirty": true}),
         );
-        assert_eq!(
-            write_child["reason"],
-            "operational_root_mutation_unsupported"
-        );
+        assert_eq!(write_child["ok"], true, "write_child: {write_child}");
 
         let registry = crate::exec_sessions::ExecRegistry::new(state_dir).unwrap();
         let exec_start = crate::exec_tools::start_core(
@@ -4005,7 +3999,7 @@ mod tests {
 
         let before_write = crate::fs_mutation::write(
             &snap,
-            &json!({"path": note, "content": "v2\n", "overwrite": true, "confirm_dirty": true}),
+            &json!({"path": note, "content": "v2\n", "overwrite": true}),
         );
         assert_eq!(
             before_write["reason"],

@@ -608,8 +608,9 @@ fn sorted_deepest_first_by_root(mut entries: Vec<(PathBuf, RootKind)>) -> Vec<(P
 
 /// Whether a root validated by the unified surface is vcs-less Operational.
 ///
-/// Operational roots are read/exec-only: mutations that rely on Git-dirty
-/// confirmation must fail closed for them instead of fabricating Git state.
+/// Operational roots have no Git-dirty state: mutations of existing files
+/// require explicit `confirm_dirty` acknowledgement instead of fabricating
+/// Git state. Creating a new file needs no such confirmation.
 pub fn is_operational_root(topology: &ProjectTopology, root: &Path) -> bool {
     topology.projects.get(root).is_some_and(|project| {
         root_kind_of(project).is_some_and(|(_, kind)| kind == RootKind::Operational)
@@ -618,9 +619,15 @@ pub fn is_operational_root(topology: &ProjectTopology, root: &Path) -> bool {
 
 /// Deterministic fail-closed guard for mutations whose safety depends on
 /// Git-dirty confirmation. Returns the error value when `root` is an
-/// operational root, otherwise `None`.
-pub fn reject_operational_root_mutation(topology: &ProjectTopology, root: &Path) -> Option<Value> {
-    is_operational_root(topology, root).then(|| operational_root_mutation_error(root))
+/// operational root and the caller has not explicitly acknowledged the
+/// missing Git safety net with `confirm_dirty=true`, otherwise `None`.
+pub fn reject_operational_root_mutation(
+    topology: &ProjectTopology,
+    root: &Path,
+    confirm_dirty: bool,
+) -> Option<Value> {
+    (is_operational_root(topology, root) && !confirm_dirty)
+        .then(|| operational_root_mutation_error(root))
 }
 
 /// The same fail-closed refusal for a target whose root kind was decided by the
@@ -629,8 +636,11 @@ pub fn reject_operational_root_mutation(topology: &ProjectTopology, root: &Path)
 /// No second probe happens here: re-resolving the root could time out and read
 /// as "not an operational root", which would silently skip the refusal a first,
 /// verified pass had already established.
-pub fn reject_operational_root_mutation_verified(target: &ManagedPath) -> Option<Value> {
-    (target.root_kind == Some(RootKind::Operational))
+pub fn reject_operational_root_mutation_verified(
+    target: &ManagedPath,
+    confirm_dirty: bool,
+) -> Option<Value> {
+    (target.root_kind == Some(RootKind::Operational) && !confirm_dirty)
         .then(|| operational_root_mutation_error(&target.root))
 }
 
@@ -639,7 +649,7 @@ fn operational_root_mutation_error(root: &Path) -> Value {
         "ok": false,
         "reason": "operational_root_mutation_unsupported",
         "root": root.to_string_lossy(),
-        "hint": "this vcs-less operational root has no Git dirty state to confirm against; write inside a Git-backed project root, or restrict this change to reading it",
+        "hint": "this vcs-less operational root has no Git dirty state to confirm against; pass confirm_dirty=true to acknowledge modifying existing files without a Git safety net, or write inside a Git-backed project root",
     })
 }
 
@@ -2157,7 +2167,7 @@ mod tests {
 
         assert!(managed_roots_from(&topology).contains(&root));
         assert!(!is_operational_root(&topology, &root));
-        assert!(reject_operational_root_mutation(&topology, &root).is_none());
+        assert!(reject_operational_root_mutation(&topology, &root, false).is_none());
         let git_only = validate_existing(&snap, file.to_str().unwrap()).unwrap();
         let validated = validate_existing_validated(&snap, file.to_str().unwrap()).unwrap();
         assert_eq!(git_only.root, validated.root);
@@ -2177,7 +2187,7 @@ mod tests {
         let root = parent.join("project");
         let snap = snapshot(&root);
         let topology = projects::derive_routing(&snap);
-        let denied = reject_operational_root_mutation(&topology, &root)
+        let denied = reject_operational_root_mutation(&topology, &root, false)
             .expect("operational roots must fail closed for Git-dirty gates");
         assert_eq!(denied["ok"], false);
         assert_eq!(denied["reason"], "operational_root_mutation_unsupported");
@@ -2673,16 +2683,16 @@ mod tests {
         let target = root.join("artifact.md");
         let path = target.to_str().unwrap();
 
-        // When the target is validated, then the write path refuses with the
-        // operational-root reason without probing the root a second time.
+        // When the target is validated, then creating a new file in the
+        // operational root succeeds without probing the root a second time.
         clear_resolution_faults();
         let validated = validate_target_validated_with_topology(&topology, path).unwrap();
         assert_eq!(validated.root_kind, Some(RootKind::Operational));
         let probes_for_validation = resolution_count(&root);
 
         clear_resolution_faults();
-        let refused = crate::fs_mutation::write_bytes(&snap, path, b"content", true, true, true);
-        assert_eq!(refused["reason"], "operational_root_mutation_unsupported");
+        let written = crate::fs_mutation::write_bytes(&snap, path, b"content", true, true, true);
+        assert_eq!(written["ok"], true, "written: {written}");
         assert_eq!(
             resolution_count(&root),
             probes_for_validation,

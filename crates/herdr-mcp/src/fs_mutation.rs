@@ -40,7 +40,9 @@ pub fn edit_with_topology(
         Ok(value) => value,
         Err(error) => return error,
     };
-    if let Some(error) = fs_security::reject_operational_root_mutation_verified(&target) {
+    if let Some(error) =
+        fs_security::reject_operational_root_mutation_verified(&target, confirm_dirty)
+    {
         return error;
     }
     let working =
@@ -192,15 +194,19 @@ fn write_bytes_with_topology(
         Ok(value) => value,
         Err(error) => return error,
     };
-    if let Some(error) = fs_security::reject_operational_root_mutation_verified(&target) {
-        return error;
-    }
     let working =
         match mutation::check_with_topology(snapshot, topology, &target.root, confirm_busy) {
             Ok(value) => value,
             Err(error) => return error,
         };
     let existed = target.real.exists();
+    if existed {
+        if let Some(error) =
+            fs_security::reject_operational_root_mutation_verified(&target, confirm_dirty)
+        {
+            return error;
+        }
+    }
     if existed && !overwrite {
         return json!({
             "ok": false,
@@ -347,7 +353,7 @@ mod tests {
     }
 
     #[test]
-    fn operational_root_mutation_fails_closed_without_touching_git() {
+    fn operational_root_mutation_requires_confirmation_for_existing_files() {
         let unique = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -370,18 +376,25 @@ mod tests {
             true
         );
 
-        // Every mutation path fails closed deterministically instead of
-        // borrowing Git-dirty semantics the root does not have.
+        // Modifying existing files fails closed without explicit
+        // confirm_dirty acknowledgement of the missing Git safety net.
         let edited = edit(
             &snap,
             &json!({"path": existing, "old_string": "before", "new_string": "after"}),
         );
         assert_eq!(edited["reason"], "operational_root_mutation_unsupported");
+        // Creating a new file needs no confirmation.
         let written = write(
             &snap,
             &json!({"path": root.join("new.md"), "content": "new\n"}),
         );
-        assert_eq!(written["reason"], "operational_root_mutation_unsupported");
+        assert_eq!(written["ok"], true, "written: {written}");
+        // With confirm_dirty, editing the existing file succeeds.
+        let edited_confirmed = edit(
+            &snap,
+            &json!({"path": existing, "old_string": "before", "new_string": "after", "confirm_dirty": true}),
+        );
+        assert_eq!(edited_confirmed["ok"], true, "edited: {edited_confirmed}");
         let patched = crate::fs_patch::apply(
             &snap,
             &json!({
@@ -391,8 +404,8 @@ mod tests {
         );
         assert_eq!(patched["reason"], "operational_root_mutation_unsupported");
 
-        assert_eq!(fs::read_to_string(&existing).unwrap(), "before\n");
-        assert!(!root.join("new.md").exists());
+        assert_eq!(fs::read_to_string(&existing).unwrap(), "after\n");
+        assert!(root.join("new.md").exists());
         assert!(!root.join("added.md").exists());
         fs::remove_dir_all(root).unwrap();
     }

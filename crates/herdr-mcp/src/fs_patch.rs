@@ -52,8 +52,14 @@ pub fn apply_with_topology(
             Ok(value) => value,
             Err(error) => return error,
         };
-    if let Some(error) = fs_security::reject_operational_root_mutation(topology, &root_path.root) {
-        return error;
+    if !dry_run {
+        if let Some(error) = fs_security::reject_operational_root_mutation(
+            topology,
+            &root_path.root,
+            confirm_dirty,
+        ) {
+            return error;
+        }
     }
     if !root_path.real.is_dir() {
         return fail(
