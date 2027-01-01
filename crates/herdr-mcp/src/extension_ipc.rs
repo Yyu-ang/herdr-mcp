@@ -930,7 +930,14 @@ mod windows_ipc {
                     value.to_string_lossy().to_string()
                 })
                 .unwrap();
-            assert!(serialized.contains(&sid), "serialized DACL: {serialized}");
+            // The SDDL serializer abbreviates the built-in Administrator
+            // account (RID 500, e.g. the GitHub Windows runner user) as the
+            // `LA` alias instead of spelling out its SID.
+            assert!(
+                serialized.contains(&sid)
+                    || (sid.ends_with("-500") && serialized.contains(";;;LA")),
+                "serialized DACL: {serialized}"
+            );
             assert_eq!(serialized.matches(";;;").count(), 1, "dacl: {serialized}");
             assert!(serialized.starts_with("D:P"), "dacl: {serialized}");
             for other in ["WD", "AU", "BU", "AN", "BG", "SY"] {

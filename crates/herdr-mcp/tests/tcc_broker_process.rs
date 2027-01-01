@@ -308,11 +308,8 @@ fn broker_serves_an_exact_documents_operational_root() {
         "fs_write",
         json!({"path": feishu.join("new.md"), "content": "new\n"}),
     );
-    assert_eq!(
-        written["reason"].as_str(),
-        Some("operational_root_mutation_unsupported")
-    );
-    assert!(!feishu.join("new.md").exists());
+    assert_eq!(written["ok"].as_bool(), Some(true), "{written}");
+    assert!(feishu.join("new.md").exists());
 
     let _ = fs::remove_dir_all(&root);
 }

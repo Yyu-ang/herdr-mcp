@@ -108,7 +108,7 @@ const BROKER_CHILD_ENV: &str = "HERDR_MCP_TCC_BROKER_CHILD";
 
 /// The 8 focused operations the broker may dispatch. This is the complete
 /// allowlist — no arbitrary operation names are accepted.
-const ALLOWED_OPS: [&str; 8] = [
+pub(crate) const ALLOWED_OPS: [&str; 8] = [
     "fs_read", "fs_list", "fs_grep", "fs_image", "fs_edit", "fs_write", "fs_patch", "git",
 ];
 
@@ -141,6 +141,15 @@ pub(crate) struct InProcessTccGuard {
     previous: Option<crate::test_env::LockToken>,
 }
 
+/// TCC exists only on macOS. On every other platform the in-process
+/// read-only capability must stay off: activating it there refuses
+/// `fs_write`/`fs_edit`/`fs_patch` in single-host mode even though no TCC
+/// authorization applies (observed on Windows, where health simultaneously
+/// reported `tcc_not_applicable_on_windows` and refused writes).
+pub(crate) fn in_process_readonly_applies(is_macos: bool) -> bool {
+    is_macos
+}
+
 impl InProcessTccGuard {
     pub(crate) fn activate() -> Self {
         #[cfg(test)]
@@ -151,8 +160,11 @@ impl InProcessTccGuard {
         IN_PROCESS_REQUESTS_DENIED.store(0, std::sync::atomic::Ordering::Relaxed);
         #[cfg(not(test))]
         {
-            let previous =
-                IN_PROCESS_READONLY_ACTIVE.swap(true, std::sync::atomic::Ordering::SeqCst);
+            let previous = if in_process_readonly_applies(cfg!(target_os = "macos")) {
+                IN_PROCESS_READONLY_ACTIVE.swap(true, std::sync::atomic::Ordering::SeqCst)
+            } else {
+                IN_PROCESS_READONLY_ACTIVE.load(std::sync::atomic::Ordering::SeqCst)
+            };
             Self { previous }
         }
         #[cfg(test)]
@@ -1543,7 +1555,13 @@ pub fn route_fs_git(
     snapshot: &Value,
     args: &Value,
 ) -> Option<Result<Value, BrokerError>> {
-    if in_process_readonly_enabled() {
+    // Defense in depth: even if the guard were activated on a platform
+    // without TCC, writes must fall through to direct execution there.
+    // (`cfg!(test)` keeps the platform-neutral unit tests exercising the
+    // read-only dispatcher on non-macOS CI.)
+    if in_process_readonly_enabled()
+        && in_process_readonly_applies(cfg!(any(target_os = "macos", test)))
+    {
         return Some(dispatch_in_process_readonly(op, snapshot, args));
     }
     if op == "fs_grep" && fs_tools::grep_prefers_in_process(args) {
@@ -4443,6 +4461,15 @@ mod tests {
             }
         }
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn user_writes_fs_in_single_host_on_platform_without_tcc() {
+        // Regression: single-host mode on Windows refused every fs_write
+        // with "in-process TCC capability is read-only" while health
+        // reported TCC as not applicable on that platform.
+        assert!(in_process_readonly_applies(true));
+        assert!(!in_process_readonly_applies(false));
     }
 
     #[test]

@@ -130,7 +130,9 @@ mod tui_terminal;
 mod update_scheduler;
 mod updater;
 mod updater_store;
-#[cfg(any(target_os = "windows", test))]
+// Not cfg-gated: link::daemon uses its file_sha256 on every platform to
+// verify the Windows current-generation marker; the module itself is
+// portable and already allows dead_code off Windows.
 mod windows_rollback;
 #[cfg(target_os = "windows")]
 mod windows_service_manager;
