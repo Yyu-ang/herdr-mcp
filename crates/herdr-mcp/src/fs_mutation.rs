@@ -200,12 +200,11 @@ fn write_bytes_with_topology(
             Err(error) => return error,
         };
     let existed = target.real.exists();
-    if existed {
-        if let Some(error) =
+    if existed
+        && let Some(error) =
             fs_security::reject_operational_root_mutation_verified(&target, confirm_dirty)
-        {
-            return error;
-        }
+    {
+        return error;
     }
     if existed && !overwrite {
         return json!({
