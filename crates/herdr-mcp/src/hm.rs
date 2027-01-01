@@ -18031,17 +18031,31 @@ for cmd in cmds:
             "outside_managed_roots",
         );
 
-        // 3. Operational (non-git) root refuses file write; secret path refuses file read.
+        // 3. Operational (non-git) root allows creating a new file, but
+        // overwriting it without --confirm-dirty is refused; secret path
+        // refuses file read.
         let plain_target = plain_canon.join("blocked.txt");
+        let created = execute_with_context(
+            &args(&["file", "write", plain_target.to_str().unwrap()]),
+            false,
+            &ctx.clone().with_stdin("blocked\n"),
+        );
+        assert_eq!(created.exit_code, 0, "{}", created.payload);
+        assert_eq!(std::fs::read_to_string(&plain_target).unwrap(), "blocked\n");
         deny(
             &execute_with_context(
-                &args(&["file", "write", plain_target.to_str().unwrap()]),
+                &args(&[
+                    "file",
+                    "write",
+                    plain_target.to_str().unwrap(),
+                    "--overwrite",
+                ]),
                 false,
-                &ctx.clone().with_stdin("blocked\n"),
+                &ctx.clone().with_stdin("pwned\n"),
             ),
             "operational_root_mutation_unsupported",
         );
-        assert!(!plain_target.exists());
+        assert_eq!(std::fs::read_to_string(&plain_target).unwrap(), "blocked\n");
 
         let secret_read = execute_with_context(
             &args(&["file", "read", env_file.to_str().unwrap()]),
