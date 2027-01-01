@@ -134,6 +134,11 @@ mod updater_store;
 // verify the Windows current-generation marker; the module itself is
 // portable and already allows dead_code off Windows.
 mod windows_rollback;
+// Portable pure helpers (task XML / launcher generation, stale-reference
+// repair) so they are unit-tested off Windows; registration lives in
+// windows_service_manager.
+#[cfg(any(target_os = "windows", test))]
+mod windows_selfheal;
 #[cfg(target_os = "windows")]
 mod windows_service_manager;
 mod work_tailers;

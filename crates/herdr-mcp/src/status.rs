@@ -1011,9 +1011,15 @@ pub fn print_doctor(
         && crate::tcc_broker::has_pending_migration_backup(&paths.config_dir);
     let link_status_report = collect_doctor_link_status_report(paths);
     let major_upgrade_backup = crate::updater::inspect_major_upgrade_backup(paths);
+    let windows_service_status = if cfg!(target_os = "windows") {
+        service_manager::doctor_status().ok()
+    } else {
+        None
+    };
     let repair_guide = build_doctor_repair_guide(
         &DoctorRepairInputs {
             is_macos: cfg!(target_os = "macos"),
+            windows_service_status: windows_service_status.as_ref(),
             tcc_broker_upgrade: tcc_broker_upgrade.as_ref(),
             tcc_broker_pending_backup,
             agent_skill_status: local_agent_skill_json.as_ref(),
@@ -1752,6 +1758,8 @@ struct DoctorRepairItem {
 
 struct DoctorRepairInputs<'a> {
     is_macos: bool,
+    /// Windows `doctor_status()` JSON; `None` off Windows.
+    windows_service_status: Option<&'a Value>,
     tcc_broker_upgrade: Option<&'a crate::tcc_broker::BrokerUpgradeStatus>,
     tcc_broker_pending_backup: bool,
     agent_skill_status: Option<&'a Value>,
@@ -1856,6 +1864,61 @@ fn build_doctor_repair_guide(
     language: crate::locale::Locale,
 ) -> Vec<DoctorRepairItem> {
     let mut items = Vec::new();
+
+    if let Some(service) = inputs.windows_service_status {
+        let stale = service
+            .get("stale_references")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        let selfheal_registered =
+            service.get("selfheal_registered").and_then(Value::as_bool) == Some(true);
+        if stale > 0 || !selfheal_registered {
+            items.push(DoctorRepairItem {
+                id: "windows_autostart",
+                status: if stale > 0 {
+                    "stale_autostart_reference"
+                } else {
+                    "selfheal_not_registered"
+                },
+                summary: match language {
+                    crate::locale::Locale::ZhCn => format!(
+                        "Windows 自启/自愈存在 {stale} 处指向已删除二进制的失效引用{}",
+                        if selfheal_registered {
+                            ""
+                        } else {
+                            "，且自愈计划任务未注册"
+                        }
+                    ),
+                    crate::locale::Locale::Ja => format!(
+                        "Windows の自動起動/自己修復に削除済みバイナリへの古い参照が {stale} 件あります{}",
+                        if selfheal_registered {
+                            ""
+                        } else {
+                            "。自己修復タスクも未登録です"
+                        }
+                    ),
+                    crate::locale::Locale::En => format!(
+                        "Windows autostart/self-heal has {stale} stale reference(s) to a removed binary{}",
+                        if selfheal_registered {
+                            ""
+                        } else {
+                            " and the self-heal scheduled task is not registered"
+                        }
+                    ),
+                },
+                command: "herdr-mcp service install".to_owned(),
+                consequence: Some(
+                    language
+                        .text(
+                            "Reinstalls the current generation, rewrites stale autostart/self-heal references to runtime/current (legacy scripts are backed up first), and registers the interactive self-heal task.",
+                            "重装当前世代，将失效的自启/自愈引用改写到 runtime/current（旧脚本会先备份），并注册桌面会话自愈计划任务。",
+                            "現在の世代を再インストールし、古い自動起動/自己修復参照を runtime/current に書き換え（旧スクリプトは先にバックアップ）、対話セッションの自己修復タスクを登録します。",
+                        )
+                        .to_owned(),
+                ),
+            });
+        }
+    }
 
     if inputs.is_macos {
         if inputs.tcc_broker_pending_backup {
@@ -4774,6 +4837,7 @@ mod tests {
         let items = build_doctor_repair_guide(
             &DoctorRepairInputs {
                 is_macos: true,
+                windows_service_status: None,
                 tcc_broker_upgrade: Some(&tcc),
                 tcc_broker_pending_backup: false,
                 agent_skill_status: Some(&agent_skill),
@@ -4864,6 +4928,7 @@ mod tests {
         let empty = build_doctor_repair_guide(
             &DoctorRepairInputs {
                 is_macos: true,
+                windows_service_status: None,
                 tcc_broker_upgrade: Some(&clean_tcc),
                 tcc_broker_pending_backup: false,
                 agent_skill_status: Some(&clean_skill),
@@ -4891,6 +4956,7 @@ mod tests {
         let items = build_doctor_repair_guide(
             &DoctorRepairInputs {
                 is_macos: false,
+                windows_service_status: None,
                 tcc_broker_upgrade: None,
                 tcc_broker_pending_backup: false,
                 agent_skill_status: Some(&clean_skill),
