@@ -180,6 +180,44 @@ impl WindowsPaths {
             Some(name) => InstanceId::parse(name),
         }
     }
+
+    fn runtime_root(&self) -> PathBuf {
+        self.current_dir
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| self.config_dir.join("runtime"))
+    }
+
+    /// Managed self-heal scheduled task (issue #7): logon + 5-minute
+    /// repetition in the interactive desktop session, so a missed or
+    /// failed Startup-shortcut start recovers without manual intervention.
+    fn selfheal_task_name(&self) -> String {
+        match self.instance_name.as_deref() {
+            None => "Herdr MCP SelfHeal".to_owned(),
+            Some(name) => format!("Herdr MCP SelfHeal - {name}"),
+        }
+    }
+
+    fn selfheal_launcher(&self) -> PathBuf {
+        self.runtime_root().join("windows-selfheal.vbs")
+    }
+
+    fn selfheal_log(&self) -> PathBuf {
+        self.runtime_root().join("windows-selfheal.log")
+    }
+
+    fn selfheal_task_xml_path(&self) -> PathBuf {
+        self.runtime_root().join("windows-selfheal-task.xml")
+    }
+
+    /// Directory of the pre-product hand-written self-heal scripts seen in
+    /// the field; install repairs stale binary references there and
+    /// doctor reports them.
+    fn legacy_selfheal_dir(&self) -> Option<PathBuf> {
+        env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .map(|dir| dir.join("Herdr-MCP-SelfHeal"))
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -446,8 +484,10 @@ pub fn doctor_status() -> Result<Value, String> {
     let link_loaded = loaded && health_link_ready(paths.port);
     let generation = current_generation(&paths);
     let link_healthy = !link_enabled || link_loaded;
+    let selfheal_registered = selfheal_registered(&paths);
+    let stale_references = stale_reference_scan(&paths);
     Ok(json!({
-        "ok": autostart_registered && loaded && healthy && link_healthy,
+        "ok": autostart_registered && selfheal_registered && stale_references.is_empty() && loaded && healthy && link_healthy,
         "implementation": IMPLEMENTATION,
         "loaded": loaded,
         "healthy": healthy,
@@ -456,6 +496,11 @@ pub fn doctor_status() -> Result<Value, String> {
         "autostart_method": "startup-folder-shortcut",
         "autostart_path": paths.startup_shortcut,
         "legacy_run_registered": legacy_run_registered(&paths)?,
+        "selfheal_registered": selfheal_registered,
+        "selfheal_task": paths.selfheal_task_name(),
+        "selfheal_launcher": paths.selfheal_launcher(),
+        "selfheal_log": paths.selfheal_log(),
+        "stale_references": stale_references,
         "generation": generation,
         "current_target": generation,
         "runtime_current": paths.current_binary,
@@ -698,6 +743,7 @@ fn install() -> Result<(), String> {
     let expected_run_value = autostart_command(&paths)?;
     if let Some(existing) = previous_run_value.as_deref()
         && existing != expected_run_value
+        && crate::windows_selfheal::count_stale_local_bin_exe_references(existing) == 0
     {
         return Err(format!(
             "legacy HKCU Run value '{}' exists with an unexpected command; refusing to overwrite it",
@@ -730,6 +776,11 @@ fn install() -> Result<(), String> {
     let mut boundary = RealWindowsBoundary;
     install_cutover_with(ctx, &mut boundary)?;
 
+    // Self-heal registration and stale-reference repair run after the
+    // cutover commits: a Task Scheduler policy failure must not roll back
+    // a healthy host, but it is reported here and keeps doctor not-ok
+    // until repaired (issue #7).
+    let selfheal = ensure_autostart_selfheal(&paths);
     let (user_cli, user_cli_shadow_repairs, user_cli_shadow_warnings) =
         ensure_windows_user_cli(&paths)?;
     print_json(&json!({
@@ -741,6 +792,7 @@ fn install() -> Result<(), String> {
         "autostart": paths.startup_shortcut,
         "autostart_method": "startup-folder-shortcut",
         "legacy_run_removed": previous_run_value.is_some(),
+        "selfheal": selfheal,
         "link_reconciled": health_link_ready(paths.port),
         "runtime_token_printed": false,
         "user_cli": user_cli,
@@ -2088,6 +2140,7 @@ fn uninstall() -> Result<(), String> {
     let _lease = ServiceMutationLease::acquire(&paths.config_dir)?;
     stop_managed_process(&paths.host_process, HOST_KIND)?;
     remove_autostart_if_owned(&paths)?;
+    let selfheal_removed = remove_selfheal_task(&paths)?;
     set_link_enabled(&paths, false)?;
     let user_cli_removed = remove_windows_user_cli(&paths)?;
     print_json(&json!({
@@ -2095,6 +2148,7 @@ fn uninstall() -> Result<(), String> {
         "action": "service_uninstall",
         "implementation": IMPLEMENTATION,
         "autostart_removed": true,
+        "selfheal_removed": selfheal_removed,
         "link_disabled": true,
         "credentials_preserved": true,
         "runtime_generations_preserved": true,
@@ -2109,14 +2163,19 @@ fn status_value() -> Result<Value, String> {
     let healthy = health_once(paths.port);
     let link_enabled = link_enabled(&paths)?;
     let link_loaded = loaded && health_link_ready(paths.port);
+    let selfheal_registered = selfheal_registered(&paths);
+    let stale_references = stale_reference_scan(&paths);
     Ok(json!({
-        "ok": autostart_registered && loaded && healthy && (!link_enabled || link_loaded),
+        "ok": autostart_registered && selfheal_registered && stale_references.is_empty() && loaded && healthy && (!link_enabled || link_loaded),
         "implementation": IMPLEMENTATION,
         "label": paths.run_value_name,
         "autostart_registered": autostart_registered,
         "autostart_method": "startup-folder-shortcut",
         "autostart_path": paths.startup_shortcut,
         "legacy_run_registered": legacy_run_registered(&paths)?,
+        "selfheal_registered": selfheal_registered,
+        "selfheal_task": paths.selfheal_task_name(),
+        "stale_references": stale_references,
         "loaded": loaded,
         "healthy": healthy,
         "generation": current_generation(&paths),
@@ -2572,6 +2631,25 @@ fn startup_shortcut_matches(paths: &WindowsPaths, shortcut: &lnks::Shortcut) -> 
             .is_some_and(|directory| same_windows_path(directory, &paths.current_dir))
 }
 
+/// Target path recorded in the Startup shortcut, if it exists and parses.
+fn startup_shortcut_target(paths: &WindowsPaths) -> Option<PathBuf> {
+    if !paths.startup_shortcut.exists() {
+        return None;
+    }
+    lnks::Shortcut::load(&paths.startup_shortcut)
+        .ok()
+        .and_then(|shortcut| shortcut.target_path)
+}
+
+/// True when the Startup shortcut points at a `herdr-mcp.exe` that no
+/// longer exists (issue #7): a stale reference install repairs by
+/// rewriting the shortcut, rather than refusing it as foreign-owned.
+fn startup_shortcut_stale(paths: &WindowsPaths) -> bool {
+    startup_shortcut_target(paths).is_some_and(|target| {
+        crate::windows_selfheal::is_stale_herdr_exe_path(&target.to_string_lossy(), target.exists())
+    })
+}
+
 fn startup_shortcut_owned(paths: &WindowsPaths) -> Result<bool, String> {
     if !paths.startup_shortcut.exists() {
         return Ok(false);
@@ -2583,6 +2661,9 @@ fn startup_shortcut_owned(paths: &WindowsPaths) -> Result<bool, String> {
         )
     })?;
     if !startup_shortcut_matches(paths, &shortcut) {
+        if startup_shortcut_stale(paths) {
+            return Ok(false);
+        }
         return Err(format!(
             "Windows Startup shortcut {} is not owned by this installation",
             paths.startup_shortcut.display()
@@ -2614,6 +2695,14 @@ fn ensure_startup_shortcut(paths: &WindowsPaths) -> Result<(), String> {
     if !startup_shortcut_matches(paths, &observed) {
         let _ = fs::remove_file(&temp);
         return Err("Windows Startup shortcut failed read-after-write verification".to_owned());
+    }
+    // A stale shortcut (target binary removed) is replaced, not kept:
+    // rename cannot overwrite an existing file on Windows.
+    if startup_shortcut_stale(paths) {
+        fs::remove_file(&paths.startup_shortcut).map_err(|error| {
+            let _ = fs::remove_file(&temp);
+            format!("cannot remove stale Windows Startup shortcut: {error}")
+        })?;
     }
     fs::rename(&temp, &paths.startup_shortcut).map_err(|error| {
         let _ = fs::remove_file(&temp);
@@ -2650,7 +2739,9 @@ fn restore_startup_shortcut_with(
 }
 
 fn require_autostart(paths: &WindowsPaths) -> Result<(), String> {
-    if autostart_registered(paths)? {
+    // The self-heal task itself invokes `service start`; it must not be
+    // blocked when the Startup shortcut alone was removed.
+    if autostart_registered(paths)? || selfheal_registered(paths) {
         Ok(())
     } else {
         Err("Windows user Startup shortcut is not installed; run `herdr-mcp install`".to_owned())
@@ -2670,6 +2761,7 @@ fn remove_autostart_if_owned(paths: &WindowsPaths) -> Result<(), String> {
     let legacy_run = read_run_value(&paths.run_value_name)?;
     if let Some(existing) = legacy_run.as_deref()
         && existing != autostart_command(paths)?
+        && crate::windows_selfheal::count_stale_local_bin_exe_references(existing) == 0
     {
         return Err(format!(
             "legacy HKCU Run value '{}' is not owned by this installation; refusing to delete it",
@@ -2681,6 +2773,256 @@ fn remove_autostart_if_owned(paths: &WindowsPaths) -> Result<(), String> {
         delete_run_value(&paths.run_value_name)?;
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Managed self-heal scheduled task + stale-reference repair (issue #7).
+// The Startup-folder shortcut alone is single-shot at logon: one missed or
+// failed start (or a host that dies later) left the device offline until
+// manual recovery, and hand-written self-heal scripts kept launching the
+// removed `~/.local/bin/herdr-mcp.exe`. Install (reused by update) now
+// registers an interactive-token task that retries `service start` every
+// 5 minutes hidden, repairs stale references in the known legacy script
+// directory, and doctor/status report both so failures stay visible.
+// ---------------------------------------------------------------------------
+
+fn run_schtasks(args: &[&str]) -> Result<String, String> {
+    let output = Command::new("schtasks.exe")
+        .args(args)
+        .stdin(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|error| format!("cannot run schtasks.exe: {error}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    if output.status.success() {
+        Ok(stdout)
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        Err(format!(
+            "schtasks {} failed ({}): {} {}",
+            args.first().copied().unwrap_or_default(),
+            output.status,
+            stdout.trim(),
+            stderr.trim()
+        ))
+    }
+}
+
+/// XML dump of the managed-name task, or `None` when it does not exist.
+fn selfheal_task_xml_query(paths: &WindowsPaths) -> Option<String> {
+    run_schtasks(&["/Query", "/TN", &paths.selfheal_task_name(), "/XML"]).ok()
+}
+
+fn selfheal_registered(paths: &WindowsPaths) -> bool {
+    selfheal_task_xml_query(paths).is_some_and(|xml| {
+        crate::windows_selfheal::task_xml_is_managed(
+            &xml,
+            &paths.selfheal_launcher().to_string_lossy(),
+        ) && crate::windows_selfheal::count_stale_local_bin_exe_references(&xml) == 0
+    })
+}
+
+fn write_file_if_changed(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if fs::read(path).is_ok_and(|existing| existing == bytes) {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
+    }
+    fs::write(path, bytes).map_err(|error| format!("cannot write {}: {error}", path.display()))
+}
+
+fn ensure_selfheal_task(paths: &WindowsPaths) -> Result<(), String> {
+    // Never overwrite a same-named task that is not ours.
+    if let Some(xml) = selfheal_task_xml_query(paths)
+        && !crate::windows_selfheal::task_xml_is_managed(
+            &xml,
+            &paths.selfheal_launcher().to_string_lossy(),
+        )
+    {
+        return Err(format!(
+            "scheduled task '{}' exists but is not managed by this installation; refusing to overwrite it",
+            paths.selfheal_task_name()
+        ));
+    }
+    let launcher = crate::windows_selfheal::selfheal_launcher_vbs(
+        &paths.current_binary.to_string_lossy(),
+        &paths.selfheal_log().to_string_lossy(),
+        paths.instance_name.as_deref(),
+    );
+    write_file_if_changed(&paths.selfheal_launcher(), launcher.as_bytes())?;
+    // Bare account name: a WORKGROUP\<user> prefix fails SID mapping on
+    // standalone machines (verified on physical hardware).
+    let user = env::var("USERNAME")
+        .map_err(|_| "USERNAME is required for the Windows self-heal task".to_owned())?;
+    let xml = crate::windows_selfheal::selfheal_task_xml(
+        &user,
+        &paths.selfheal_launcher().to_string_lossy(),
+    );
+    // schtasks /XML expects UTF-16LE when the declaration says so.
+    let mut utf16: Vec<u8> = vec![0xFF, 0xFE];
+    for unit in xml.encode_utf16() {
+        utf16.extend_from_slice(&unit.to_le_bytes());
+    }
+    write_file_if_changed(&paths.selfheal_task_xml_path(), &utf16)?;
+    run_schtasks(&[
+        "/Create",
+        "/TN",
+        &paths.selfheal_task_name(),
+        "/XML",
+        &paths.selfheal_task_xml_path().to_string_lossy(),
+        "/F",
+    ])?;
+    if !selfheal_registered(paths) {
+        return Err(format!(
+            "scheduled task '{}' did not verify after creation",
+            paths.selfheal_task_name()
+        ));
+    }
+    Ok(())
+}
+
+fn remove_selfheal_task(paths: &WindowsPaths) -> Result<bool, String> {
+    let Some(xml) = selfheal_task_xml_query(paths) else {
+        return Ok(false);
+    };
+    if !crate::windows_selfheal::task_xml_is_managed(
+        &xml,
+        &paths.selfheal_launcher().to_string_lossy(),
+    ) {
+        return Err(format!(
+            "scheduled task '{}' is not managed by this installation; refusing to delete it",
+            paths.selfheal_task_name()
+        ));
+    }
+    run_schtasks(&["/Delete", "/TN", &paths.selfheal_task_name(), "/F"])?;
+    let _ = fs::remove_file(paths.selfheal_launcher());
+    let _ = fs::remove_file(paths.selfheal_task_xml_path());
+    Ok(true)
+}
+
+/// Legacy hand-written self-heal scripts that still reference the removed
+/// `.local/bin/herdr-mcp.exe`.
+fn legacy_selfheal_scripts_with_stale_refs(paths: &WindowsPaths) -> Vec<(PathBuf, String)> {
+    let Some(dir) = paths.legacy_selfheal_dir() else {
+        return Vec::new();
+    };
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_script = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("ps1")
+                    || ext.eq_ignore_ascii_case("cmd")
+                    || ext.eq_ignore_ascii_case("bat")
+                    || ext.eq_ignore_ascii_case("vbs")
+            });
+        if !is_script {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        if bytes.len() > 1024 * 1024 {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        if crate::windows_selfheal::count_stale_local_bin_exe_references(&text) > 0 {
+            found.push((path, text));
+        }
+    }
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    found
+}
+
+/// Read-only scan of every autostart/self-heal reference we know about
+/// that points at a removed binary. Doctor/status surface these and stay
+/// not-ok until install repairs them.
+fn stale_reference_scan(paths: &WindowsPaths) -> Vec<Value> {
+    let mut stale = Vec::new();
+    if startup_shortcut_stale(paths) {
+        stale.push(json!({
+            "kind": "startup_shortcut",
+            "path": paths.startup_shortcut,
+            "target": startup_shortcut_target(paths),
+        }));
+    }
+    if let Ok(Some(run_value)) = read_run_value(&paths.run_value_name)
+        && crate::windows_selfheal::count_stale_local_bin_exe_references(&run_value) > 0
+    {
+        stale.push(json!({
+            "kind": "legacy_run_value",
+            "name": paths.run_value_name,
+            "command": run_value,
+        }));
+    }
+    for (path, text) in legacy_selfheal_scripts_with_stale_refs(paths) {
+        stale.push(json!({
+            "kind": "legacy_selfheal_script",
+            "path": path,
+            "references": crate::windows_selfheal::count_stale_local_bin_exe_references(&text),
+        }));
+    }
+    if let Some(xml) = selfheal_task_xml_query(paths)
+        && crate::windows_selfheal::count_stale_local_bin_exe_references(&xml) > 0
+    {
+        stale.push(json!({
+            "kind": "selfheal_task",
+            "task": paths.selfheal_task_name(),
+        }));
+    }
+    stale
+}
+
+/// Install-time repair: register the managed self-heal task and rewrite
+/// stale references in legacy self-heal scripts (keeping a backup).
+/// Failures are collected as warnings, never fatal to the install: the
+/// host is already running, and doctor keeps reporting the gap.
+fn ensure_autostart_selfheal(paths: &WindowsPaths) -> Value {
+    let mut warnings = Vec::new();
+    let mut repaired_scripts = Vec::new();
+    for (path, text) in legacy_selfheal_scripts_with_stale_refs(paths) {
+        let (repaired, count) =
+            crate::windows_selfheal::repair_stale_local_bin_exe_references(&text);
+        let backup = path.with_extension(format!(
+            "{}.bak-herdr-mcp-{}",
+            path.extension()
+                .and_then(|ext| ext.to_str())
+                .unwrap_or("script"),
+            unix_now_ms()
+        ));
+        let result = fs::copy(&path, &backup)
+            .map_err(|error| format!("cannot back up {}: {error}", path.display()))
+            .and_then(|_| {
+                fs::write(&path, repaired.as_bytes())
+                    .map_err(|error| format!("cannot repair {}: {error}", path.display()))
+            });
+        match result {
+            Ok(()) => repaired_scripts.push(json!({
+                "path": path,
+                "backup": backup,
+                "references_repaired": count,
+            })),
+            Err(error) => warnings.push(error),
+        }
+    }
+    if let Err(error) = ensure_selfheal_task(paths) {
+        warnings.push(error);
+    }
+    json!({
+        "registered": selfheal_registered(paths),
+        "task": paths.selfheal_task_name(),
+        "launcher": paths.selfheal_launcher(),
+        "log": paths.selfheal_log(),
+        "repaired_scripts": repaired_scripts,
+        "warnings": warnings,
+    })
 }
 
 fn restore_run_value(name: &str, value: Option<&str>) -> Result<(), String> {

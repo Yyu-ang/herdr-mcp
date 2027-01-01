@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Windows 自启自愈（#7）：** 新增受管自愈计划任务 `Herdr MCP SelfHeal`（桌面交互会话、登录+每 5 分钟、隐藏运行 `runtime/current/herdr-mcp.exe service start`，退出码落 `windows-selfheal.log`），弥补 Startup 快捷方式单次启动失败后无人拉起；install/update 修复指向已删除 `~/.local/bin/herdr-mcp.exe` 的失效自启/自愈引用（旧脚本先备份），doctor/status 报告 `selfheal_registered` 与 `stale_references` 并在未修复时保持 not-ok，uninstall 删除该任务。
+
 ## v1.7.1 — 2026-12-21
 
 > 完整升级指引、PR 变更清单与已知问题见 [docs/releases/v1.7.1.md](docs/releases/v1.7.1.md)。本版本基于 `main`（`e074488f`），新增常驻守护进程跨设备 Tailnet 连接池与短 TTL 设备目录缓存并打通 `hm --on` 写直连（含回环鉴权、能力协商、有界请求体与写关联加固）、发布 Public MCP Contract Epoch 9，并同步三语文档与异常恢复流水线 v7 契约。
